@@ -58,6 +58,7 @@ export function imageContent(name, value) {
 
 export default function (pi) {
   const analyst = process.env.AI_ANALYST_ENABLED === 'true';
+  const renderQueue = analyst && process.env.AI_ANALYST_RENDER_QUEUE_ENABLED === 'true';
   const active = analyst ? [...names, ...analystNames] : names;
   const string = () => Type.String({ maxLength: 4000 });
   const optional = schema => Type.Optional(schema);
@@ -428,10 +429,12 @@ export default function (pi) {
       "Idempotently create or revise this task's own private draft board. Widgets are {id, component:{type:'AnalysisWidget', props:{analysisRef|analysisId, visualization}}}. To revise, pass boardId + expectedRevision and keep each stable widget id; keep committed widgets by analysisId or resend them by analysisRef. Changing a committed widget requires repair.widgetId naming that widget id and may not change meaning.",
     analyst_readback:
       'Read stored board/analysis revisions and execute saved queries to compare with intent.',
-    analyst_verify_render:
-      'Request an isolated render of a board revision; returns a receipt and bounded screenshots when available.',
-    analyst_record_inspection:
-      'Record screenshot observations keyed to receipt, screenshot hash and widget ID.',
+    analyst_verify_render: renderQueue
+      ? 'Queue an isolated render of a saved board revision. Returns a job ID immediately, not pixels or a verification result.'
+      : 'Request an isolated render of a board revision; returns a receipt and bounded screenshots when available.',
+    analyst_record_inspection: renderQueue
+      ? 'Unavailable for background visual checks. Do not call this tool for queued work.'
+      : 'Record screenshot observations keyed to receipt, screenshot hash and widget ID.',
     analyst_request_change:
       'Propose an exact change to an existing board; the user must confirm before anything is applied.',
   };

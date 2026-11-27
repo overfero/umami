@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { basename, isAbsolute, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { isAnalystEnabled } from '@/lib/analyst/flags';
+import { isAnalystEnabled, isAnalystRenderQueueEnabled } from '@/lib/analyst/flags';
 import { canInspectImages, capabilityMatchesConfiguration } from '../image-capability.mjs';
 import {
   fixtureSchema,
@@ -187,6 +187,7 @@ export async function runAssistant(input: RuntimeInput) {
         AI_PI_ROOT: root,
         AI_REASONING_LEVEL: 'off',
         AI_ANALYST_ENABLED: 'true',
+        ...(isAnalystRenderQueueEnabled() ? { AI_ANALYST_RENDER_QUEUE_ENABLED: 'true' } : {}),
       },
       bridge: resolve('scripts/ai/native.mjs'),
       offlineProvider: offline.provider,
@@ -209,7 +210,10 @@ export async function runAssistant(input: RuntimeInput) {
   }
   env.AI_REASONING_LEVEL = reasoningLevel(process.env);
   const analyst = !!input.analyst && isAnalystEnabled();
-  if (analyst) env.AI_ANALYST_ENABLED = 'true';
+  if (analyst) {
+    env.AI_ANALYST_ENABLED = 'true';
+    if (isAnalystRenderQueueEnabled()) env.AI_ANALYST_RENDER_QUEUE_ENABLED = 'true';
+  }
   if (!isAbsolute(env.AI_PI_ROOT)) throw new Error('AI installation must be absolute');
   gatewayConfig(env, input.imageCapability);
   if (
@@ -309,6 +313,7 @@ export async function runAssistantProcess(input: RuntimeInput, options: RuntimeO
       assistantPrompt(
         input.context,
         allowed.some(name => name.startsWith('analyst_')),
+        options.env.AI_ANALYST_RENDER_QUEUE_ENABLED === 'true',
       ),
     ];
     const child = spawn(process.execPath, args, {

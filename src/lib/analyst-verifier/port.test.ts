@@ -5,6 +5,7 @@ import { crc32, deflateSync } from 'node:zlib';
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { expect, it } from 'vitest';
+import { setImmediate as nextTick } from 'node:timers/promises';
 import { createDockerLauncher, dockerArgs, VERIFIER_ORIGIN } from './launcher.mjs';
 import { createVerifierPort, isolatedLauncher, registerIsolatedLauncher } from './port.mjs';
 import { VERIFIER_AUDIENCE } from './capability.mjs';
@@ -41,7 +42,7 @@ const widgets = [{ id: 'w', executionId: 'e1', definitionHash: 'h'.repeat(64) }]
  * Simulated container behind the REAL docker launcher (spawn seam): it speaks the stdio protocol,
  * performs the capability exchange and canvas GET over the private channel, then answers.
  */
-function fakeLaunch(result: (job: any, canvas: string) => any) {
+function fakeLaunch(result: (job: any, canvas: string) => any, waitForClose = Promise.resolve()) {
   const jobs: any[] = [];
   const argv: string[][] = [];
   const spawn = (_cmd: string, args: string[]) => {
@@ -49,7 +50,6 @@ function fakeLaunch(result: (job: any, canvas: string) => any) {
     const proc: any = new EventEmitter();
     proc.stdout = new PassThrough();
     proc.stdin = new PassThrough();
-    proc.kill = () => undefined;
     const pending = new Map<number, (m: any) => void>();
     let id = 0;
     const ask = (m: any) =>
@@ -73,11 +73,54 @@ function fakeLaunch(result: (job: any, canvas: string) => any) {
           ? await ask({ type: 'http', method: 'GET', path: '/canvas' })
           : { body: '' };
       proc.stdout.write(`${JSON.stringify(result(m, canvas.body))}\n`);
+      await waitForClose;
+      proc.emit('exit', 0);
+      proc.emit('close', 0);
     });
+    if (args[0] !== 'run') setImmediate(() => proc.emit('close', 0));
+    // In production the docker CLI exits on SIGKILL before the host removes by name.
+    proc.kill = () => {
+      proc.emit('exit', null);
+      proc.emit('close', null);
+    };
     return proc;
   };
   return { launcher: createDockerLauncher({ spawn: spawn as any }), jobs, argv };
 }
+
+it('does not release the render result while its restricted container is still closing', async () => {
+  let close!: () => void;
+  let sent!: () => void;
+  const waitForClose = new Promise<void>(resolve => {
+    close = resolve;
+  });
+  const sentResult = new Promise<void>(resolve => {
+    sent = resolve;
+  });
+  const { launcher } = fakeLaunch(job => {
+    sent();
+    return good(job);
+  }, waitForClose);
+  const port = createVerifierPort({
+    enabled: true,
+    launcher,
+    authorize: async () => true,
+    prepare,
+  })!;
+  let settled = false;
+  const render = port.render({ scope, expectedWidgets: widgets, signal: undefined }).finally(() => {
+    settled = true;
+  });
+  try {
+    await sentResult;
+    await nextTick();
+    expect(settled).toBe(false);
+  } finally {
+    close();
+    await render;
+  }
+});
+
 /** Trusted host execution double: returns the exact ids/hashes the receipt must match. */
 const prepare = async (_scope: any, expected: any[]) =>
   expected.map(w => ({
@@ -93,7 +136,7 @@ const view = (width: number, height: number, w = widgets) => ({
   offset: 0,
   widgets: w.map(x => ({ ...x, state: 'rendered' })),
 });
-const good = (job: any, canvas = '') => ({
+const good = (job: any) => ({
   type: 'result',
   receipt: {
     boardId: job.scope.boardId,
@@ -178,7 +221,7 @@ it('render: capability exchange over the private channel, canvas from trusted ex
 
 it('canvas is denied without the exchanged session', async () => {
   let page = 'unset';
-  const { launcher } = fakeLaunch((job, canvas) => {
+  const { launcher } = fakeLaunch((_job, canvas) => {
     page = canvas;
     return { type: 'failure', code: 'x' };
   });

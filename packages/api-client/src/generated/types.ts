@@ -353,6 +353,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/api/ai/assistant/chats/{chatId}/visual-jobs': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Poll render status for an owned assistant chat (no screenshots or receipts) */
+    get: operations['getAiAssistantChatVisualJobs'];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   '/api/ai/boards/chat': {
     parameters: {
       query?: never;
@@ -5317,6 +5334,78 @@ export interface operations {
            *     }
            */
           'application/json': components['schemas']['ApiError'];
+        };
+      };
+    };
+  };
+  getAiAssistantChatVisualJobs: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** Format: uuid */
+        chatId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful response. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': {
+            /** Format: uuid */
+            id: string;
+            /** @enum {string} */
+            status: 'queued' | 'rendering' | 'screenshot-ready' | 'stale' | 'failed';
+          }[];
+        };
+      };
+      /** @description Unauthorized. */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json':
+            | components['schemas']['ApiError']
+            | {
+                error: string;
+              };
+        };
+      };
+      /** @description Forbidden. */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ApiError'];
+        };
+      };
+      /** @description Request rejected. */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': {
+            error: string;
+          };
+        };
+      };
+      /** @description Request rejected. */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': {
+            error: string;
+          };
         };
       };
     };

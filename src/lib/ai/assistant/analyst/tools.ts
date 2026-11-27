@@ -34,6 +34,7 @@ import {
 } from './task';
 import { sanitize } from './sanitize';
 import { TaskFenceError } from '@/queries/prisma/analysis';
+import { isAnalystRenderQueueEnabled } from '@/lib/analyst/flags';
 
 export const ANALYST_TOOLS = [
   'analyst_discover',
@@ -640,6 +641,7 @@ async function verifyRender(
   args: { boardId: string; rerender?: boolean },
   task: Task,
 ): Promise<AnalystResult> {
+  if (isAnalystRenderQueueEnabled()) return { json: await queueRender(input, args, task) };
   const own = task.draftIds.find(d => d.boardId === args.boardId);
   if (!own && !(await input.deps.canViewBoard(input.auth, args.boardId)))
     return { json: fail('not_found', 'Board not found') };
@@ -780,7 +782,40 @@ async function verifyRender(
   }
 }
 
+async function queueRender(
+  input: AnalystInput,
+  args: { boardId: string; rerender?: boolean },
+  task: Task,
+) {
+  const { verifierLauncher } = await import('./deps');
+  if (!verifierLauncher())
+    return fail('verifier_unavailable', 'Visual verification is unavailable; data checks only', {
+      visualStatus: 'visual_pending',
+    });
+  const { captureRenderTarget } = await import('./render-queue/authority');
+  const { enqueueRender } = await import('./render-queue/store');
+  const signal = input.interaction.signal;
+  const target = await captureRenderTarget(input.scope.userId, args.boardId, signal);
+  if (!target) return fail('not_found', 'Board is inaccessible or unsupported by the verifier');
+  const draft = task.draftIds.find(item => item.boardId === args.boardId);
+  if (draft && draft.revision !== target.boardRevision)
+    return fail('conflict', 'Board revision changed; reread before requesting a render');
+  await consume(input.scope, args.rerender ? 'rerenders' : 'renders');
+  const id = await enqueueRender(input.scope, target, signal);
+  return id
+    ? {
+        ok: true,
+        jobId: id,
+        boardRevision: target.boardRevision,
+        status: 'queued',
+        visualStatus: 'visual_pending',
+      }
+    : fail('render_not_queued', 'Render queue is full or the task is no longer active');
+}
+
 async function recordInspection(input: AnalystInput, args: any) {
+  if (isAnalystRenderQueueEnabled())
+    return fail('inspection_unavailable', 'Queued screenshots are not visually verified');
   if (!canInspectImages(input.imageCapability))
     return fail(
       'image_capability_unavailable',

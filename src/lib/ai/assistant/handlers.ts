@@ -14,7 +14,8 @@ import { store, summary } from './store';
 import { runAssistant } from './runtime';
 import { executeTool, Interaction } from './tools';
 import { advanceTurn, clearResults, finishTurn } from './analytics/results';
-import { isAnalystEnabled } from '@/lib/analyst/flags';
+import { isAnalystEnabled, isAnalystRenderQueueEnabled } from '@/lib/analyst/flags';
+import { z } from 'zod';
 import { ImageToolResult } from './runtime';
 import type { AnalystToolName } from './analyst/tools';
 import type { TaskScope } from './analyst/task';
@@ -79,8 +80,32 @@ export async function getChat(request: Request, context: Context): Promise<Respo
   return json({
     ...summary(result.chat),
     messages: result.chat.messages.map(message => message.content),
+    ...(isAnalystRenderQueueEnabled() ? { visualJobsEnabled: true } : {}),
   });
 }
+
+export async function getVisualJobs(request: Request, context: Context): Promise<Response> {
+  const { auth, error } = await parseRequest(request);
+  const send = (body: unknown, status = 200) =>
+    Response.json(body, { status, headers: { 'Cache-Control': 'private, no-store' } });
+  if (error) {
+    const response = error() as Response;
+    response.headers.set('Cache-Control', 'private, no-store');
+    return response;
+  }
+  if (!auth?.user?.id) return send({ error: 'Unauthorized' }, 401);
+  const userId: string = auth.user.id;
+  const { chatId } = await context.params;
+  if (!chatId || !z.uuid().safeParse(chatId).success) return send({ error: 'Chat not found' }, 404);
+  try {
+    const { chatVisualJobs } = await import('./analyst/render-queue/service');
+    const jobs = await chatVisualJobs(userId, chatId, request.signal);
+    return jobs === null ? send({ error: 'Chat not found' }, 404) : send(jobs);
+  } catch {
+    return send({ error: 'Visual check status unavailable' }, 503);
+  }
+}
+
 export async function renameChat(request: Request, context: Context): Promise<Response> {
   const result = await owned(request, context);
   if (result.response) return result.response;
@@ -172,7 +197,8 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
   };
   // Trusted server decision; the request cannot opt in, select a task or a principal.
   const analyst = isAnalystEnabled();
-  const imageCapability = analyst ? await resolveTurnImageCapability() : undefined;
+  const renderQueue = isAnalystRenderQueueEnabled();
+  const imageCapability = analyst && !renderQueue ? await resolveTurnImageCapability() : undefined;
   const lifecycle = analyst ? await analystModules() : null;
   let scope: TaskScope | undefined;
   // Host-derived task status/phase; only emitted when the analyst flag bound a persisted task.
@@ -353,15 +379,24 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
                         ? String(result.data.board?.id)
                         : null;
                   if (name === 'analyst_verify_render') {
+                    const queued =
+                      renderQueue && result?.ok === true && result?.status === 'queued';
+                    if (queued)
+                      emit({
+                        type: 'visual-job',
+                        chatId,
+                        job: { id: result.jobId, status: 'queued' },
+                      });
                     visualPending =
-                      result?.visualStatus === 'visual_pending' &&
-                      ((!deps.verifier && result?.code === 'verifier_unavailable') ||
-                        result?.code === 'image_capability_unavailable');
+                      (queued && result.boardRevision === readbackRevision) ||
+                      (result?.visualStatus === 'visual_pending' &&
+                        ((!deps.verifier && result?.code === 'verifier_unavailable') ||
+                          result?.code === 'image_capability_unavailable'));
                     verified =
                       !!readbackBoard &&
                       (args as any)?.boardId === readbackBoard &&
                       // Image capability absence is distinct from configured verifier failure.
-                      (result?.ok === true || visualPending);
+                      ((!renderQueue && result?.ok === true) || visualPending);
                   }
                   if (name === 'analyst_record_inspection' && result?.ok !== true) verified = false;
                   // The tool may have persisted a lifecycle change (e.g. budget block); re-read it.
@@ -395,7 +430,8 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
               .then(task => emitTask(task.status))
               .catch(() => undefined);
           // Done only after a successful data readback of a saved draft followed by an eligible
-          // verification outcome (receipt or data_verified_visual_pending); never on attempts alone.
+          // verification outcome (legacy receipt or data-verified / visual pending, including
+          // durable enqueue). Completing the chat task is not visual certification.
           if (
             scope &&
             lifecycle &&

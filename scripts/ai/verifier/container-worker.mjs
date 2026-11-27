@@ -42,6 +42,9 @@ const transport = async ({ method, path, body }) => request('http', { method, pa
 const controller = new AbortController();
 let used = false;
 let browser;
+// Host death can leave a Docker attach request's stdin in an ambiguous state. Keep an
+// independent container wall-clock limit, including launch and browser shutdown.
+setTimeout(() => process.exit(1), 45_000).unref();
 createInterface({ input: process.stdin }).on('line', async line => {
   let message;
   try {
@@ -100,5 +103,6 @@ createInterface({ input: process.stdin }).on('line', async line => {
 });
 process.stdin.on('end', () => {
   controller.abort();
-  void browser?.close().finally(() => process.exit(0));
+  if (!browser) process.exit(0);
+  else void browser.close().finally(() => process.exit(0));
 });

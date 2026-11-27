@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { validateBundle, issueBundleConfirmation } from '@/lib/analyst/bundle';
 import { getResolvedComponentEntity } from '@/lib/boards';
 import { getCompareDate, parseDateRange } from '@/lib/date';
@@ -18,7 +18,7 @@ import { getAllUserWebsitesIncludingTeamAccess } from '@/queries/prisma/website'
 import { getWebsiteDateRange } from '@/queries/sql/getWebsiteDateRange';
 import { getAiQueryScope, withAiRead } from '@/lib/ai/query';
 import { getUser } from '@/queries/prisma/user';
-import { isAnalystVerifierEnabled } from '@/lib/analyst/flags';
+import { isAnalystRenderQueueEnabled, isAnalystVerifierEnabled } from '@/lib/analyst/flags';
 import {
   createVerifierPort,
   createBuiltRenderer,
@@ -29,8 +29,9 @@ import { createDockerLauncher } from '@/lib/analyst-verifier/launcher.mjs';
 import { getUserTask } from './task';
 import type { AnalystDeps, VerifierPort } from './tools';
 import type { BoardParameters } from '@/lib/types';
+import { nativeDefinitionHash } from './render-queue/authority';
 
-type VerifierScope = {
+export type VerifierScope = {
   userId: string;
   taskId: string;
   boardId: string;
@@ -94,10 +95,15 @@ export async function prepareVerifierWidgets(
   scope: VerifierScope,
   expected: { id: string; definitionHash: string }[],
   signal?: AbortSignal,
+  authorize = verifierAuthority,
+  background = false,
 ) {
-  if (!(await verifierAuthority(scope))) throw new Error('revoked');
+  signal?.throwIfAborted();
+  const read = <T>(work: () => Promise<T>) =>
+    background && signal ? withAiRead(work, signal) : work();
+  if (!(await authorize(scope))) throw new Error('revoked');
   // Widget -> analysis binding comes from the stored board at the captured revision only.
-  const board = await getBoard(scope.boardId);
+  const board = await read(() => getBoard(scope.boardId));
   if (!board || board.revision !== scope.boardRevision) throw new Error('stale_revision');
   // Copy once: neither a caller nor a renderer may mutate the saved layout used for this job.
   const savedBoard = structuredClone({
@@ -123,7 +129,7 @@ export async function prepareVerifierWidgets(
     expected.some(w => !bound.has(w.id))
   )
     throw new Error('widget_set_mismatch');
-  const user = await getUser(scope.userId);
+  const user = await read(() => getUser(scope.userId));
   if (!user) throw new Error('revoked');
   const auth = { user: { ...user, isAdmin: user.role === 'admin' } } as any;
   const widgets = [];
@@ -156,19 +162,18 @@ export async function prepareVerifierWidgets(
         Object.keys(range).some(key => !['startAt', 'endAt', 'timezone'].includes(key))
       )
         throw new Error('unsupported_native_semantics');
-      if (!(await canViewWebsiteSection(auth, entityId, ['overview', 'compare'])))
+      if (!(await read(() => canViewWebsiteSection(auth, entityId, ['overview', 'compare']))))
         throw new Error('revoked');
-      const definitionHash = createHash('sha256')
-        .update(
-          JSON.stringify({ type: component.type, entityId, datePolicy: 'default-UTC', props }),
-        )
-        .digest('hex');
+      const definitionHash = nativeDefinitionHash(component.type, entityId, props);
       if (widget.definitionHash !== definitionHash) throw new Error('stale_revision');
       // Same authorized native API helpers as /websites/:id/stats, no duplicated SQL.
-      const filters = await getQueryFilters(parsed.data, entityId);
-      const stats = await getWebsiteStats(entityId, filters);
-      const comparisonRange = getCompareDate('prev', filters.startDate, filters.endDate);
-      const comparison = await getWebsiteStats(entityId, { ...filters, ...comparisonRange });
+      const { stats, comparison } = await read(async () => {
+        const filters = await getQueryFilters(parsed.data, entityId);
+        const stats = await getWebsiteStats(entityId, filters);
+        const range = getCompareDate('prev', filters.startDate, filters.endDate);
+        const comparison = await getWebsiteStats(entityId, { ...filters, ...range });
+        return { stats, comparison };
+      });
       widgets.push({
         id: widget.id,
         executionId: randomUUID(),
@@ -185,14 +190,15 @@ export async function prepareVerifierWidgets(
     }
     if (component.type !== 'AnalysisWidget') throw new Error('unsupported_widget');
     const analysisId = component.props?.analysisId;
-    const analysis = analysisId ? await getAnalysis(analysisId) : null;
+    const analysis = analysisId ? await read(() => getAnalysis(analysisId)) : null;
     if (
       !analysis ||
       analysis.revision !== scope.analysisRevisions[analysis.id] ||
       analysis.definitionHash !== widget.definitionHash ||
-      !(await canViewAnalysis(auth, analysis))
+      !(await read(() => canViewAnalysis(auth, analysis)))
     )
       throw new Error('stale_revision');
+    if (background && !(await authorize(scope))) throw new Error('revoked');
     const envelope = await executeAnalysis(auth, normalizeDefinition(analysis.definition), {
       now,
       signal,
@@ -234,12 +240,14 @@ export async function prepareVerifierWidgets(
     });
   }
   if (signal?.aborted) throw new Error('cancelled');
-  if (!(await verifierAuthority(scope))) throw new Error('revoked');
+  if (!(await authorize(scope))) throw new Error('revoked');
   // Recheck native source authority after preparation as well as before each query.
   for (const widget of widgets)
     if (
       widget.native &&
-      !(await canViewWebsiteSection(auth, widget.native.websiteId, ['overview', 'compare']))
+      !(await read(() =>
+        canViewWebsiteSection(auth, widget.native.websiteId, ['overview', 'compare']),
+      ))
     )
       throw new Error('revoked');
   const serialized = JSON.stringify(widgets);
@@ -254,22 +262,53 @@ export async function prepareVerifierWidgets(
   return freeze(structuredClone(widgets));
 }
 
-let port: VerifierPort | null | undefined;
 /** Both the flag AND a trusted registered restricted launcher are required; otherwise null. */
-function verifier(): VerifierPort | null {
+export function verifierLauncher() {
   if (!isAnalystVerifierEnabled()) return null;
   // Trusted bootstrap: only the explicit server setting selects the restricted Docker launcher.
   if (!isolatedLauncher() && process.env.AI_ANALYST_VERIFIER_LAUNCHER === 'docker')
     registerIsolatedLauncher(
       createDockerLauncher({ image: process.env.AI_ANALYST_VERIFIER_IMAGE }),
     );
-  const launcher = isolatedLauncher();
+  return isolatedLauncher();
+}
+
+export type RestrictedReceipt = Awaited<ReturnType<VerifierPort['render']>>['receipt'] & {
+  boardId: string;
+  analysisRevisions: Record<string, number>;
+  status: 'rendered_not_inspected';
+  errors: [];
+  views: {
+    viewport: { width: number; height: number };
+    hash: string;
+    offset: number;
+    widgets: {
+      id: string;
+      state: 'rendered' | 'empty';
+      executionId: string;
+      definitionHash: string;
+    }[];
+  }[];
+};
+
+type RestrictedPort = Omit<VerifierPort, 'render'> & {
+  render(
+    input: Parameters<VerifierPort['render']>[0],
+  ): Promise<{ artifactId: string; receipt: RestrictedReceipt }>;
+};
+
+export function restrictedVerifier(
+  authorize: (scope: VerifierScope) => Promise<boolean>,
+  background = false,
+) {
+  const launcher = verifierLauncher();
   if (!launcher) return null;
-  port ??= createVerifierPort({
+  return createVerifierPort({
     enabled: true,
     launcher,
-    authorize: verifierAuthority,
-    prepare: prepareVerifierWidgets,
+    authorize,
+    prepare: (scope, expected, signal) =>
+      prepareVerifierWidgets(scope, expected, signal, authorize, background),
     // Only trusted bootstrap selects the local built app; never a model/request URL.
     ...(process.env.NODE_ENV === 'production'
       ? {
@@ -282,7 +321,13 @@ function verifier(): VerifierPort | null {
           },
         }
       : {}),
-  }) as VerifierPort | null;
+  }) as RestrictedPort | null;
+}
+
+let port: VerifierPort | null | undefined;
+function verifier() {
+  if (!isAnalystVerifierEnabled()) return null;
+  port ??= restrictedVerifier(verifierAuthority);
   return port;
 }
 
@@ -334,6 +379,6 @@ export function analystDeps(): AnalystDeps {
     hashBundle,
     commitBundle,
     issueConfirmation: issueBundleConfirmation,
-    verifier: verifier(),
+    verifier: isAnalystRenderQueueEnabled() ? null : verifier(),
   };
 }

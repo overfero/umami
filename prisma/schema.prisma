@@ -35,6 +35,7 @@ model User {
   apiKeys              ApiKey[]
   aiChats              AiChat[]
   analystTasks         AnalystTask[]
+  analystRenderJobs    AnalystRenderJob[]
 
   @@map("user")
 }
@@ -50,6 +51,7 @@ model AiChat {
   user     User            @relation(fields: [userId], references: [id], onDelete: Cascade)
   messages AiChatMessage[]
   analystTasks AnalystTask[]
+  analystRenderJobs AnalystRenderJob[]
 
   @@index([userId, updatedAt])
   @@map("ai_chat")
@@ -76,10 +78,42 @@ model AnalystTask {
 
   chat AiChat @relation(fields: [chatId], references: [id], onDelete: Cascade)
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  renderJobs AnalystRenderJob[]
 
   @@index([userId, chatId])
   @@index([expiresAt])
   @@map("analyst_task")
+}
+
+model AnalystRenderJob {
+  id                String    @id @db.Uuid
+  userId            String    @map("user_id") @db.Uuid
+  chatId            String    @map("chat_id") @db.Uuid
+  taskId            String    @map("task_id") @db.Uuid
+  boardId           String    @map("board_id") @db.Uuid
+  boardRevision     Int       @map("board_revision")
+  analysisRevisions Json      @map("analysis_revisions")
+  expectedWidgets   Json      @map("expected_widgets")
+  status            String    @db.VarChar(20)
+  attempts          Int       @default(0)
+  leaseToken        String?   @map("lease_token") @db.Uuid
+  leaseUntil        DateTime? @map("lease_until") @db.Timestamptz(6)
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  deadlineAt        DateTime  @map("deadline_at") @db.Timestamptz(6)
+  retainUntil       DateTime  @map("retain_until") @db.Timestamptz(6)
+  artifactUntil     DateTime? @map("artifact_until") @db.Timestamptz(6)
+  receipt           Json?
+  pixels            Bytes?
+
+  user User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  chat AiChat      @relation(fields: [chatId], references: [id], onDelete: Cascade)
+  task AnalystTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@index([userId, chatId])
+  @@index([chatId])
+  @@index([taskId])
+  @@index([retainUntil])
+  @@map("analyst_render_job")
 }
 
 model AiChatMessage {

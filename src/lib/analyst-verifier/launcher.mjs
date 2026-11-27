@@ -63,6 +63,13 @@ export function createDockerLauncher({ spawn = nodeSpawn, image = VERIFIER_IMAGE
     const child = new EventEmitter();
     let buffer = '';
     let exited = false;
+    let cleanup;
+    const closed = new Promise(resolve =>
+      proc.once('close', code => {
+        resolve(code);
+        child.emit('close', code);
+      }),
+    );
     proc.stdout.setEncoding('utf8');
     proc.stdout.on('data', chunk => {
       buffer += chunk;
@@ -87,10 +94,57 @@ export function createDockerLauncher({ spawn = nodeSpawn, image = VERIFIER_IMAGE
     child.send = message => {
       if (!exited) proc.stdin.write(`${JSON.stringify(message)}\n`);
     };
+    // Await normal --rm exit on success. On abort/failure stop the local launcher first,
+    // then prove the uniquely named container is gone before releasing durable admission.
+    child.cleanup = ({ graceful = false } = {}) => {
+      cleanup ??= (async () => {
+        const within = async (work, ms) => {
+          let timer;
+          try {
+            return await Promise.race([
+              work,
+              new Promise(resolve => {
+                timer = setTimeout(() => resolve(null), ms);
+              }),
+            ]);
+          } finally {
+            clearTimeout(timer);
+          }
+        };
+        if (graceful && (await within(closed, 2000)) === 0) return;
+        if (!exited) proc.kill('SIGKILL');
+        if ((await within(closed, 2000)) === null && !exited)
+          throw new Error('worker_cleanup_failed');
+        // Docker may already have removed the container. Treat that as success only if a
+        // successful daemon listing confirms absence; a disconnected daemon is not proof.
+        const command = (args, output = false) => {
+          const child = spawn('docker', args, {
+            stdio: ['ignore', output ? 'pipe' : 'ignore', 'ignore'],
+            shell: false,
+            env: { PATH: process.env.PATH, HOME: process.env.HOME },
+          });
+          let stdout = '';
+          child.stdout?.on('data', data => {
+            stdout += data;
+          });
+          const result = new Promise(resolve => {
+            child.once('error', () => resolve(null));
+            child.once('close', code => resolve(code === 0 ? stdout.trim() : null));
+          });
+          return within(result, 3000).then(value => {
+            if (value === null) child.kill('SIGKILL');
+            return value;
+          });
+        };
+        await command(['rm', '-f', name]);
+        const remaining = await command(['ps', '-aq', '--filter', `name=^/${name}$`], true);
+        if (remaining !== '') throw new Error('worker_cleanup_failed');
+      })();
+      return cleanup;
+    };
     child.kill = () => {
-      if (exited) return;
-      proc.kill('SIGTERM');
-      spawn('docker', ['rm', '-f', name], { stdio: 'ignore', shell: false }).on('error', () => {});
+      child.emit('error', new Error('invalid_worker_transport'));
+      void child.cleanup().catch(() => undefined);
     };
     return child;
   };

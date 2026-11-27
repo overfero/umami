@@ -53,22 +53,33 @@ export function createDispatcher({
             let jsonTransportBytes = 0;
             let artifact;
             let session;
-            const stop = error => {
+            const stop = (error, result) => {
               if (terminal) return;
               terminal = true;
               clearTimeout(timer);
               signal?.removeEventListener('abort', cancel);
-              child.kill();
-              if (error) {
-                if (artifact) artifacts.discard(artifact.id);
-                reject(error);
-              }
+              void (async () => {
+                try {
+                  if (typeof child.cleanup === 'function')
+                    await child.cleanup({ graceful: !error });
+                  else child.kill(); // Explicit fixture transport only.
+                  if (error) throw error;
+                  if (signal?.aborted) throw new Error('cancelled_or_timeout');
+                  artifact = await artifacts.put(scope, result.images);
+                  if (signal?.aborted) throw new Error('cancelled_or_timeout');
+                  resolve({ artifactId: artifact.id, receipt: result.receipt });
+                } catch (failure) {
+                  if (artifact) artifacts.discard(artifact.id);
+                  reject(failure);
+                }
+              })();
             };
             const cancel = () => stop(new Error('cancelled_or_timeout'));
             const timer = setTimeout(cancel, 30_000);
             signal?.addEventListener('abort', cancel, { once: true });
             child.on('error', () => stop(new Error('worker_failed')));
-            child.on('exit', () => {
+            child.on('close', () => {
+              // Docker can exit before stdout has drained its final JSON line.
               if (!terminal && !receivingResult) stop(new Error('worker_exited'));
             });
             child.on('message', async message => {
@@ -172,14 +183,8 @@ export function createDispatcher({
                   )
                     throw new Error('incomplete_coverage');
                   if (terminal || !(await authorize(scope))) throw new Error('revoked');
-                  artifact = await artifacts.put(scope, images);
-                  if (terminal) {
-                    artifacts.discard(artifact.id);
-                    return;
-                  }
-                  stop();
-                  resolve({
-                    artifactId: artifact.id,
+                  stop(null, {
+                    images,
                     receipt: {
                       boardId: scope.boardId,
                       boardRevision: scope.boardRevision,

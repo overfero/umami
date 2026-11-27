@@ -184,6 +184,8 @@ export function fixtureEnv({
   built = false,
   databaseUrl = FIXTURE_DATABASE,
   verifierImage = undefined,
+  visualQueue = false,
+  renderWorker = false,
 }) {
   return {
     PATH: process.env.PATH,
@@ -194,6 +196,10 @@ export function fixtureEnv({
     NODE_OPTIONS: process.env.ANALYST_FIXTURE_NODE_OPTIONS ?? '--max-old-space-size=2048',
     PORT: port,
     NEXT_TELEMETRY_DISABLED: '1',
+    ...(visualQueue && !flagsOff ? { AI_ANALYST_RENDER_QUEUE_ENABLED: 'true' } : {}),
+    ...(visualQueue && renderWorker && !flagsOff
+      ? { AI_ANALYST_RENDER_WORKER_ENABLED: 'true' }
+      : {}),
     DATABASE_URL: databaseUrl,
     PGOPTIONS: `-c search_path=${fixtureSchema(databaseUrl)}`,
     APP_SECRET: 'synthetic-analyst-fixture-only',
@@ -221,12 +227,28 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   validateFixturePorts([port, offPort]);
   const flagsOff = process.env.ANALYST_FIXTURE_FLAGS === 'off';
   const built = process.env.ANALYST_FIXTURE_BUILT === '1';
+  const visualQueue = process.env.ANALYST_FIXTURE_VISUAL_QUEUE === '1';
+  if (visualQueue && (!built || flagsOff || offPort))
+    throw new Error('The visual queue test requires one built flags-on fixture');
   const piRoot = process.env.AI_PI_ROOT;
   if (!piRoot && !flagsOff)
     throw new Error('AI_PI_ROOT (pinned Pi install) required for the offline turn');
   const verifier =
     spawnSync('docker', ['image', 'inspect', 'umami-analyst-verifier:local'], { stdio: 'ignore' })
       .status === 0;
+  if (visualQueue && !verifier) throw new Error('Missing restricted verifier fixture image');
+  let verifierImage;
+  if (visualQueue) {
+    verifierImage = spawnSync(
+      'docker',
+      ['image', 'inspect', '--format', '{{.Id}}', 'umami-analyst-verifier:local'],
+      {
+        encoding: 'utf8',
+      },
+    ).stdout?.trim();
+    if (!/^sha256:[a-f0-9]{64}$/.test(verifierImage ?? ''))
+      throw new Error('Missing pinned restricted verifier fixture image');
+  }
   const nonce = randomBytes(32).toString('hex');
   const dir = sanitizedProject(resolve('.'), nonce, { localDependencies: built });
   if (built) installFixtureDependencies(dir);
@@ -262,9 +284,30 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
           schema: fixtureSchema(databaseUrl),
         }),
       );
-      const env = { dir, port, nonce, piRoot, verifier, built, databaseUrl };
+      const env = {
+        dir,
+        port,
+        nonce,
+        piRoot,
+        verifier,
+        verifierImage,
+        built,
+        databaseUrl,
+        visualQueue,
+      };
       const next = join(dir, 'node_modules/.bin/next');
       const children = [];
+      let restartWithWorker;
+      const stopChild = child =>
+        new Promise(resolve => {
+          if (child.exitCode !== null || child.signalCode !== null || !child.pid) return resolve();
+          const timer = setTimeout(() => child.kill('SIGKILL'), 5000);
+          child.once('exit', () => {
+            clearTimeout(timer);
+            resolve();
+          });
+          child.kill('SIGTERM');
+        });
       if (built) {
         // next.config validateSourceUrl requires a source pointer in production (build AND start).
         const head = spawnSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
@@ -288,17 +331,27 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
           readFileSync(join(dir, '.next/BUILD_ID'), 'utf8').trim(),
           databaseUrl,
         );
-        for (const [p, off] of [[port, flagsOff], ...(offPort ? [[offPort, true]] : [])])
-          children.push(
-            spawn(next, ['start', '--hostname', '127.0.0.1', '--port', p], {
-              cwd: dir,
-              stdio: 'inherit',
-              env: {
-                ...fixtureEnv({ ...env, port: p, flagsOff: off }),
-                NEXT_PUBLIC_SOURCE_URL: sourceUrl,
-              },
-            }),
-          );
+        const start = (p, off, renderWorker = false) => {
+          const child = spawn(next, ['start', '--hostname', '127.0.0.1', '--port', p], {
+            cwd: dir,
+            stdio: 'inherit',
+            env: {
+              ...fixtureEnv({ ...env, port: p, flagsOff: off, renderWorker }),
+              NEXT_PUBLIC_SOURCE_URL: sourceUrl,
+            },
+          });
+          child.on('error', () => {
+            /* Fixture readiness or the lifecycle wait fails below. */
+          });
+          children.push(child);
+          return child;
+        };
+        const first = start(port, flagsOff);
+        if (offPort) start(offPort, true);
+        restartWithWorker = async () => {
+          await stopChild(first);
+          start(port, false, true);
+        };
       } else
         children.push(
           spawn(next, ['dev', '--webpack', '--hostname', '127.0.0.1', '--port', port], {
@@ -315,6 +368,34 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       process.on('SIGTERM', onInterrupt);
       try {
         if (!children.length) throw new Error('Missing fixture child');
+        if (visualQueue) {
+          const { testVisualQueue } = await import('./visual-queue.mjs');
+          await testVisualQueue({ port, databaseUrl, restartWithWorker });
+          // Database fault injection below needs exclusive ownership of claims in this namespace.
+          await Promise.all(children.map(stopChild));
+          const integration = spawnSync(
+            resolve('node_modules/.bin/vitest'),
+            ['run', 'src/lib/ai/assistant/analyst/render-queue/queue.integration.test.ts'],
+            {
+              cwd: resolve('.'),
+              stdio: 'inherit',
+              timeout: 120_000,
+              env: {
+                PATH: process.env.PATH,
+                HOME: '/tmp',
+                APP_SECRET: 'synthetic-analyst-fixture-only',
+                ANALYST_QUEUE_DB_TEST: '1',
+                DATABASE_URL: databaseUrl,
+                PGOPTIONS: `-c search_path=${fixtureSchema(databaseUrl)}`,
+              },
+            },
+          );
+          if (integration.status !== 0)
+            throw new Error(
+              `Queue PostgreSQL integration failed (${integration.status ?? integration.signal})`,
+            );
+          return;
+        }
         const outcome = await Promise.race(
           children.map(
             child =>
@@ -328,23 +409,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         if (process.exitCode !== 0)
           throw new Error(`Fixture child failed (${outcome.code ?? outcome.signal})`);
       } finally {
-        stop('SIGTERM');
-        await Promise.all(
-          children.map(
-            child =>
-              new Promise(resolve => {
-                if (child.exitCode !== null || child.signalCode !== null) return resolve();
-                const timer = setTimeout(() => {
-                  child.kill('SIGKILL');
-                  resolve();
-                }, 5000);
-                child.once('exit', () => {
-                  clearTimeout(timer);
-                  resolve();
-                });
-              }),
-          ),
-        );
+        await Promise.all(children.map(stopChild));
         process.removeListener('SIGINT', onInterrupt);
         process.removeListener('SIGTERM', onInterrupt);
       }

@@ -9,6 +9,7 @@ export const ASSISTANT_API = {
   chats: '/ai/assistant/chats',
   /** GET → AssistantChat, PATCH {title} → AssistantChatSummary, DELETE → {ok:true} */
   chat: (chatId: string) => `/ai/assistant/chats/${chatId}`,
+  visualJobs: (chatId: string) => `/ai/assistant/chats/${chatId}/visual-jobs`,
   /**
    * POST {message, context?} with `Accept: text/event-stream` → SSE of AssistantStreamEvent.
    * One active turn per chat. The user message is persisted before streaming starts and the
@@ -21,6 +22,16 @@ export const ASSISTANT_API = {
   cancel: (chatId: string) => `/ai/assistant/chats/${chatId}/cancel`,
 } as const;
 
+export const VISUAL_JOB_STATUSES = [
+  'queued',
+  'rendering',
+  'screenshot-ready',
+  'stale',
+  'failed',
+] as const;
+export type VisualJobStatus = (typeof VISUAL_JOB_STATUSES)[number];
+export type VisualJob = { id: string; status: VisualJobStatus };
+
 export interface AssistantChatSummary {
   id: string;
   title: string;
@@ -30,6 +41,7 @@ export interface AssistantChatSummary {
 
 export interface AssistantChat extends AssistantChatSummary {
   messages: AssistantMessage[];
+  visualJobsEnabled?: boolean;
 }
 
 /** Optional page context the UI sends with a turn (e.g. the website being viewed). */
@@ -185,6 +197,7 @@ export type AssistantStreamEvent =
   | { type: 'part'; part: AssistantPart }
   | { type: 'title'; chatId: string; title: string }
   | { type: 'task'; taskId: string; status: AnalystTaskStatus; phase: AnalystPhase }
+  | { type: 'visual-job'; chatId: string; job: VisualJob }
   | { type: 'done'; message: AssistantMessage }
   | { type: 'error'; error: string; message?: AssistantMessage };
 
@@ -199,6 +212,7 @@ export const ASSISTANT_STREAM_EVENTS = [
   'part',
   'title',
   'task',
+  'visual-job',
   'done',
   'error',
 ] as const;

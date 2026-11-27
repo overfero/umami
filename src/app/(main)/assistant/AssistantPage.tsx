@@ -17,6 +17,7 @@ import {
   type AssistantPart,
   type AssistantReply,
   applyAssistantEvent,
+  type VisualJob,
 } from '@/lib/ai/assistant/protocol';
 import { getApiUrl } from '@/lib/api-url';
 import { getClientAuthToken } from '@/lib/client';
@@ -40,6 +41,7 @@ async function request(path: string, method = 'GET', data?: unknown, signal?: Ab
   const response = await fetch(getApiUrl(path), {
     method,
     signal,
+    cache: 'no-store',
     headers: {
       authorization: `Bearer ${getClientAuthToken()}`,
       'Content-Type': 'application/json',
@@ -51,7 +53,7 @@ async function request(path: string, method = 'GET', data?: unknown, signal?: Ab
     const body = await response.json().catch(() => null);
     throw Object.assign(
       new Error(`Assistant request failed (${response.status}). Please try again.`),
-      { body },
+      { body, status: response.status },
     );
   }
   return response;
@@ -97,6 +99,8 @@ export function AssistantPage() {
   } | null>(null);
   const [title, setTitle] = useState('');
   const [task, setTask] = useState<TaskView | null>(null);
+  const [visual, setVisual] = useState<{ chatId: string; jobs: VisualJob[] } | null>(null);
+  const visualChatId = chat?.visualJobsEnabled ? chat.id : null;
   const controller = useRef<AbortController | null>(null);
   const selection = useRef(0);
   const log = useRef<HTMLDivElement>(null);
@@ -131,12 +135,47 @@ export function AssistantPage() {
     node.style.height = `${Math.min(node.scrollHeight, 180)}px`;
   }, [draft]);
 
+  useEffect(() => {
+    if (!visualChatId) return;
+    const abort = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    async function poll(chatId: string) {
+      if (abort.signal.aborted) return;
+      let delay = 2500;
+      try {
+        const response = await request(
+          ASSISTANT_API.visualJobs(chatId),
+          'GET',
+          undefined,
+          abort.signal,
+        );
+        const jobs: VisualJob[] = await response.json();
+        if (!abort.signal.aborted) setVisual({ chatId, jobs });
+        // Terminal evidence can still become stale (revision/access/expiry); keep rechecking it.
+        if (!jobs.length) delay = 10_000;
+      } catch (error) {
+        if (abort.signal.aborted) return;
+        const status = (error as { status?: number }).status;
+        setVisual(null);
+        if (status === 401 || status === 403 || status === 404) return;
+        delay = 5000;
+      }
+      if (!abort.signal.aborted) timer = setTimeout(() => void poll(chatId), delay);
+    }
+    void poll(visualChatId);
+    return () => {
+      abort.abort();
+      clearTimeout(timer);
+    };
+  }, [visualChatId]);
+
   function updateSummary(summary: AssistantChatSummary) {
     setChats(list => [summary, ...list.filter(item => item.id !== summary.id)]);
   }
   async function openChat(id: string) {
     const version = ++selection.current;
     setTask(null);
+    setVisual(null);
     setLoading(true);
     setError('');
     setHistory(false);
@@ -223,6 +262,18 @@ export function AssistantPage() {
           );
         }
         if (event.type === 'error') setError(event.error);
+        if (event.type === 'visual-job' && event.chatId === id) {
+          setChat(value => (value?.id === id ? { ...value, visualJobsEnabled: true } : value));
+          setVisual(current => ({
+            chatId: id,
+            jobs: [
+              ...(current?.chatId === id
+                ? current.jobs.filter(job => job.id !== event.job.id)
+                : []),
+              event.job,
+            ],
+          }));
+        }
         if (event.type === 'task') {
           taskId = event.taskId;
           setTask(value => ({
@@ -334,6 +385,7 @@ export function AssistantPage() {
                 ++selection.current;
                 setChat(null);
                 setTask(null);
+                setVisual(null);
                 setLoading(false);
                 setError('');
                 setHistory(false);
@@ -475,6 +527,16 @@ export function AssistantPage() {
                       )}
                     </article>
                   ))
+                )}
+                {visual && visual.chatId === chat?.id && visual.jobs.length > 0 && (
+                  <section className={styles.card} aria-label="Visual checks" aria-live="polite">
+                    {visual.jobs.map(job => (
+                      <p key={job.id} data-visual-job-status={job.status}>
+                        Visual check: {job.status}
+                        {job.status === 'screenshot-ready' && ' (not visually verified)'}
+                      </p>
+                    ))}
+                  </section>
                 )}
                 {task && <TaskPanel task={task} />}
                 {busy && (

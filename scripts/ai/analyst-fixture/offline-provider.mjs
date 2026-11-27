@@ -104,7 +104,9 @@ export function nextStep(messages) {
     default:
       return {
         text: `Offline fixture turn complete; render status: ${
-          json?.ok === false ? (json.visualStatus ?? json.code) : 'rendered_not_inspected'
+          json?.ok === false
+            ? (json.visualStatus ?? json.code)
+            : (json?.status ?? 'rendered_not_inspected')
         }`,
       };
   }
