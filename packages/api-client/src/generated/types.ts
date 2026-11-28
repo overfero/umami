@@ -5338,78 +5338,6 @@ export interface operations {
       };
     };
   };
-  getAiAssistantChatVisualJobs: {
-    parameters: {
-      query?: never;
-      header?: never;
-      path: {
-        /** Format: uuid */
-        chatId: string;
-      };
-      cookie?: never;
-    };
-    requestBody?: never;
-    responses: {
-      /** @description Successful response. */
-      200: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          'application/json': {
-            /** Format: uuid */
-            id: string;
-            /** @enum {string} */
-            status: 'queued' | 'rendering' | 'screenshot-ready' | 'stale' | 'failed';
-          }[];
-        };
-      };
-      /** @description Unauthorized. */
-      401: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          'application/json':
-            | components['schemas']['ApiError']
-            | {
-                error: string;
-              };
-        };
-      };
-      /** @description Forbidden. */
-      403: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          'application/json': components['schemas']['ApiError'];
-        };
-      };
-      /** @description Request rejected. */
-      404: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          'application/json': {
-            error: string;
-          };
-        };
-      };
-      /** @description Request rejected. */
-      503: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          'application/json': {
-            error: string;
-          };
-        };
-      };
-    };
-  };
   getAiAssistantChats: {
     parameters: {
       query?: never;
@@ -5799,6 +5727,83 @@ export interface operations {
       };
       /** @description Request rejected. */
       429: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': {
+            /** @description Error details returned when the operation fails. */
+            error: string;
+          };
+        };
+      };
+    };
+  };
+  getAiAssistantChatVisualJobs: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        chatId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful response. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': {
+            /**
+             * Format: uuid
+             * @description Unique identifier of the resource.
+             */
+            id: string;
+            /** @enum {string} */
+            status: 'queued' | 'rendering' | 'screenshot-ready' | 'stale' | 'failed';
+          }[];
+        };
+      };
+      /** @description Unauthorized. */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json':
+            | components['schemas']['ApiError']
+            | {
+                /** @description Error details returned when the operation fails. */
+                error: string;
+              };
+        };
+      };
+      /** @description Forbidden. */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ApiError'];
+        };
+      };
+      /** @description Request rejected. */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': {
+            /** @description Error details returned when the operation fails. */
+            error: string;
+          };
+        };
+      };
+      /** @description Request rejected. */
+      503: {
         headers: {
           [name: string]: unknown;
         };
