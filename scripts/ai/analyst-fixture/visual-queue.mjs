@@ -6,6 +6,22 @@ import { join } from 'node:path';
 import { chromium, expect, request } from '@playwright/test';
 import { fixtureSchema } from '../../../src/lib/ai/fixture-database.mjs';
 
+// Classify only the fixture's own routes. Never log URLs, headers, bodies, or console/error text.
+function assistantRequest(req, origin) {
+  const url = URL.parse(req.url());
+  if (url?.origin !== origin) return null;
+  const method = req.method();
+  if (url.pathname === '/api/ai/assistant/chats') {
+    if (method === 'GET') return 'history';
+    if (method === 'POST') return 'create-chat';
+  }
+  if (method === 'POST' && /^\/api\/ai\/assistant\/chats\/[0-9a-f-]{36}\/turn$/i.test(url.pathname))
+    return 'turn';
+  if (method === 'GET' && /^\/api\/ai\/assistant\/chats\/[0-9a-f-]{36}\/visual-jobs$/i.test(url.pathname))
+    return 'poll';
+  return null;
+}
+
 export async function testVisualQueue({ port, databaseUrl, restartWithWorker }) {
   const schema = fixtureSchema(databaseUrl);
   assert.match(schema ?? '', /^analyst_fixture_[a-f0-9]{24}$/);
@@ -32,6 +48,18 @@ export async function testVisualQueue({ port, databaseUrl, restartWithWorker }) 
     ).trim();
   const chats = '/api/ai/assistant/chats';
   const title = 'Build a synthetic pageviews board for the visual queue';
+  let stage = 'starting fixture';
+  let page;
+  const network = [];
+  let turnRequests = 0;
+  const issues = { consoleErrors: 0, pageErrors: 0 };
+  function record(event, req, status) {
+    const route = assistantRequest(req, origin);
+    if (!route) return;
+    if (event === 'request' && route === 'turn') turnRequests++;
+    if (network.length >= 20) network.shift();
+    network.push({ event, route, ...(status === undefined ? {} : { status }) });
+  }
   try {
     await expect
       .poll(
@@ -64,15 +92,49 @@ export async function testVisualQueue({ port, databaseUrl, restartWithWorker }) 
     );
     const open = async () => {
       const tab = await context.newPage();
+      page = tab;
+      tab.on('request', req => record('request', req));
+      tab.on('response', res => record('response', res.request(), res.status()));
+      tab.on('requestfailed', req => record('failed', req));
+      tab.on('console', message => {
+        if (message.type() === 'error') issues.consoleErrors++;
+      });
+      tab.on('pageerror', () => {
+        issues.pageErrors++;
+      });
       await tab.goto(`${origin}/assistant`);
       return tab;
     };
+    stage = 'opening assistant';
     const first = await open();
     const message = first.getByRole('textbox', { name: 'Message Assistant' });
+    const send = first.getByRole('button', { name: 'Send message', exact: true });
+    const log = first.getByRole('log', { name: 'Messages' });
+    stage = 'waiting for composer readiness';
     await message.fill(title);
-    await message.press('Enter');
+    // Unlike Enter on the textarea, the enabled submit button is gated by history loading.
+    await expect(send).toBeEnabled({ timeout: 15_000 });
+    stage = 'submitting through the composer';
+    const [response] = await Promise.all([
+      first.waitForResponse(res => assistantRequest(res.request(), origin) === 'turn', {
+        timeout: 15_000,
+      }),
+      send.click({ timeout: 10_000 }),
+    ]);
+    stage = 'checking turn HTTP status and SSE type';
+    assert.equal(response.status(), 200, 'Assistant rejected the submitted turn');
+    assert.match(response.headers()['content-type'] ?? '', /^text\/event-stream\b/);
+    stage = 'checking submitted prompt and timeline';
+    assert.equal(
+      response.request().postDataJSON()?.message === title,
+      true,
+      'Turn did not send the fixture prompt',
+    );
+    await expect(log.getByText(title, { exact: true })).toBeVisible({ timeout: 5000 });
+    stage = 'waiting for queued status and stream settlement';
     await expect(first.getByText('Visual check: queued')).toBeVisible({ timeout: 120_000 });
-    await expect(first.getByRole('log')).toHaveAttribute('aria-busy', 'false');
+    await expect(log).toHaveAttribute('aria-busy', 'false');
+    stage = 'checking queued job and chat isolation';
     const list = await (await api.get(chats, { headers })).json();
     const { id } = list.find(chat => chat.title === title);
     assert.match(id, /^[0-9a-f-]{36}$/);
@@ -104,6 +166,7 @@ export async function testVisualQueue({ port, databaseUrl, restartWithWorker }) 
     );
     await first.close();
 
+    stage = 'restarting fixture with worker';
     await restartWithWorker();
     await expect
       .poll(
@@ -117,19 +180,18 @@ export async function testVisualQueue({ port, databaseUrl, restartWithWorker }) 
         { timeout: 60_000 },
       )
       .toBe(200);
+    stage = 'reopening chat and waiting for screenshot-ready';
+    const beforeReopen = turnRequests;
     const reopened = await open();
-    const turnsAfterRestart = [];
-    reopened.on('request', req => {
-      if (req.url().endsWith('/turn')) turnsAfterRestart.push(req.url());
-    });
     await reopened.getByRole('button', { name: title, exact: true }).click();
     await expect(
       reopened.getByText('Visual check: screenshot-ready (not visually verified)'),
     ).toBeVisible({ timeout: 90_000 });
-    assert.deepEqual(turnsAfterRestart, []);
+    assert.equal(turnRequests, beforeReopen, 'Reopening chat replayed an assistant turn');
     assert.deepEqual(await (await api.get(path, { headers })).json(), [
       { id: queued.id, status: 'screenshot-ready' },
     ]);
+    stage = 'checking board-revision invalidation';
     // Deterministic revision change after render. Neither stale readiness nor pixels are exposed.
     sql(`update board set revision = revision + 1 where board_id =
       (select board_id from analyst_render_job where id = '${queued.id}'::uuid);`);
@@ -145,6 +207,32 @@ export async function testVisualQueue({ port, databaseUrl, restartWithWorker }) 
     console.log(
       'Ticket 01: real chat queued, tab closed, built server restarted, restricted screenshot-ready, private polling, stale revision denied',
     );
+  } catch (error) {
+    const ui =
+      page && !page.isClosed()
+        ? await page
+            .locator('body')
+            .evaluate(
+              body => ({
+                composerPresent: !!body.querySelector('textarea[aria-label="Message Assistant"]'),
+                sendDisabled:
+                  body.querySelector('button[aria-label="Send message"]')
+                    ?.matches(':disabled, [aria-disabled="true"]') ?? null,
+                busy: body.querySelector('[role="log"]')?.getAttribute('aria-busy') === 'true',
+                alerts: body.querySelectorAll('[role="alert"]').length,
+                jobs: ['queued', 'rendering', 'screenshot-ready', 'stale', 'failed'].filter(status =>
+                  body.querySelector(`[data-visual-job-status="${status}"]`),
+                ),
+              }),
+              undefined,
+              { timeout: 1000 },
+            )
+            .catch(() => null)
+        : null;
+    console.error('[ticket01-fixture]', JSON.stringify({ stage, network, turnRequests, issues, ui }));
+    // Playwright call logs can include raw browser output or request identifiers.
+    const failure = error?.name === 'TimeoutError' ? 'timed out' : 'failed';
+    throw new Error(`Ticket 01 browser fixture ${failure} while ${stage}; see [ticket01-fixture]`);
   } finally {
     await browser.close();
     await api.dispose();
