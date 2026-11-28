@@ -109,6 +109,12 @@ const headers = [
     headers: apiHeaders,
   },
   {
+    // Next keeps headers already set by routing. Override the generic API cache policy here
+    // as well as in the handler so polling responses (including auth failures) are not stored.
+    source: '/api/ai/assistant/chats/:chatId/visual-jobs',
+    headers: [{ key: 'Cache-Control', value: 'private, no-store' }],
+  },
+  {
     source: '/:path*',
     headers: defaultHeaders,
   },

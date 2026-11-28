@@ -17,9 +17,40 @@ function assistantRequest(req, origin) {
   }
   if (method === 'POST' && /^\/api\/ai\/assistant\/chats\/[0-9a-f-]{36}\/turn$/i.test(url.pathname))
     return 'turn';
-  if (method === 'GET' && /^\/api\/ai\/assistant\/chats\/[0-9a-f-]{36}\/visual-jobs$/i.test(url.pathname))
+  if (
+    method === 'GET' &&
+    /^\/api\/ai\/assistant\/chats\/[0-9a-f-]{36}\/visual-jobs$/i.test(url.pathname)
+  )
     return 'poll';
   return null;
+}
+
+const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const jobStatuses = ['queued', 'rendering', 'screenshot-ready', 'stale', 'failed'];
+
+// Compare safe projections only; never use raw response data in an assertion or diagnostic.
+function jobSummary(jobs, id) {
+  const job = Array.isArray(jobs) ? jobs[0] : null;
+  return {
+    count: Array.isArray(jobs) ? jobs.length : null,
+    status: jobStatuses.includes(job?.status) ? job.status : null,
+    idValid: typeof job?.id === 'string' && uuid.test(job.id),
+    idMatches: id === undefined || job?.id === id,
+    metadataOnly: !!job && Object.keys(job).sort().join(',') === 'id,status',
+  };
+}
+
+function cacheSummary(response) {
+  const directives = (response.headers()['cache-control'] ?? '')
+    .toLowerCase()
+    .split(',')
+    .map(directive => directive.trim());
+  return {
+    private: directives.includes('private'),
+    noStore: directives.includes('no-store'),
+    noCache: directives.includes('no-cache'),
+    public: directives.includes('public'),
+  };
 }
 
 export async function testVisualQueue({ port, databaseUrl, restartWithWorker }) {
@@ -47,10 +78,13 @@ export async function testVisualQueue({ port, databaseUrl, restartWithWorker }) 
       { input: `set search_path to ${schema};\n${statement}`, encoding: 'utf8' },
     ).trim();
   const chats = '/api/ai/assistant/chats';
-  const title = 'Build a synthetic pageviews board for the visual queue';
+  const prompt = 'Build a synthetic pageviews board for the visual queue';
+  const title = prompt.slice(0, 60);
   let stage = 'starting fixture';
+  let failureCheck;
   let page;
   const network = [];
+  const apiStatuses = [];
   let turnRequests = 0;
   const issues = { consoleErrors: 0, pageErrors: 0 };
   function record(event, req, status) {
@@ -60,30 +94,67 @@ export async function testVisualQueue({ port, databaseUrl, restartWithWorker }) 
     if (network.length >= 20) network.shift();
     network.push({ event, route, ...(status === undefined ? {} : { status }) });
   }
-  try {
+  function check(label, actual, expected) {
+    stage = label;
+    failureCheck = { actual, expected };
+    assert.deepEqual(actual, expected);
+    failureCheck = undefined;
+  }
+  async function call(label, method, path, expected, options) {
+    stage = label;
+    failureCheck = { actual: null, expected };
+    const response = await api[method](path, { timeout: 10_000, ...options });
+    const actual = response.status();
+    apiStatuses.push({ label, actual, expected });
+    check(label, actual, expected);
+    return response;
+  }
+  async function json(label, response) {
+    stage = label;
+    return response.json();
+  }
+  function checkPrivate(label, response) {
+    const { noCache, ...actual } = cacheSummary(response);
+    // Retain no-cache for diagnosis, but it is not a substitute for no-store.
+    stage = label;
+    failureCheck = {
+      actual: { ...actual, noCache },
+      expected: { private: true, noStore: true, public: false },
+    };
+    assert.deepEqual(actual, failureCheck.expected);
+    failureCheck = undefined;
+  }
+  async function waitForServer(label) {
+    stage = label;
+    failureCheck = { actual: null, expected: 200 };
     await expect
       .poll(
         async () => {
           try {
-            return (await api.get('/api/heartbeat')).status();
+            failureCheck.actual = (await api.get('/api/heartbeat', { timeout: 2000 })).status();
           } catch {
-            return 0;
+            failureCheck.actual = null;
           }
+          return failureCheck.actual;
         },
         { timeout: 60_000 },
       )
       .toBe(200);
-    const login = await api.post('/api/auth/login', {
+    failureCheck = undefined;
+  }
+  try {
+    await waitForServer('waiting for initial fixture heartbeat');
+    const login = await call('login as fixture owner', 'post', '/api/auth/login', 200, {
       data: { username: 'admin', password: 'umami' },
     });
-    assert.equal(login.status(), 200);
-    const loginToken = (await login.json()).token;
-    const password = await api.post('/api/me/password', {
+    const loginToken = (await json('reading owner login JSON', login))?.token;
+    check('owner login token present', typeof loginToken === 'string' && !!loginToken, true);
+    const password = await call('change fixture owner password', 'post', '/api/me/password', 200, {
       headers: { authorization: `Bearer ${loginToken}` },
       data: { currentPassword: 'umami', newPassword: 'Synthetic-visual-queue-01!' },
     });
-    assert.equal(password.status(), 200);
-    const { token } = await password.json();
+    const token = (await json('reading password-change JSON', password))?.token;
+    check('replacement owner token present', typeof token === 'string' && !!token, true);
     const headers = { authorization: `Bearer ${token}` };
     const context = await browser.newContext();
     await context.addInitScript(
@@ -111,7 +182,7 @@ export async function testVisualQueue({ port, databaseUrl, restartWithWorker }) 
     const send = first.getByRole('button', { name: 'Send message', exact: true });
     const log = first.getByRole('log', { name: 'Messages' });
     stage = 'waiting for composer readiness';
-    await message.fill(title);
+    await message.fill(prompt);
     // Unlike Enter on the textarea, the enabled submit button is gated by history loading.
     await expect(send).toBeEnabled({ timeout: 15_000 });
     stage = 'submitting through the composer';
@@ -121,88 +192,182 @@ export async function testVisualQueue({ port, databaseUrl, restartWithWorker }) 
       }),
       send.click({ timeout: 10_000 }),
     ]);
-    stage = 'checking turn HTTP status and SSE type';
-    assert.equal(response.status(), 200, 'Assistant rejected the submitted turn');
-    assert.match(response.headers()['content-type'] ?? '', /^text\/event-stream\b/);
-    stage = 'checking submitted prompt and timeline';
-    assert.equal(
-      response.request().postDataJSON()?.message === title,
+    check('turn HTTP status', response.status(), 200);
+    check(
+      'turn uses SSE',
+      /^text\/event-stream\b/.test(response.headers()['content-type'] ?? ''),
       true,
-      'Turn did not send the fixture prompt',
     );
-    await expect(log.getByText(title, { exact: true })).toBeVisible({ timeout: 5000 });
-    stage = 'waiting for queued status and stream settlement';
+    stage = 'reading submitted prompt';
+    check(
+      'turn sent the fixture prompt',
+      response.request().postDataJSON()?.message === prompt,
+      true,
+    );
+    stage = 'waiting for submitted prompt in the timeline';
+    await expect(log.getByText(prompt, { exact: true })).toBeVisible({ timeout: 5000 });
+    stage = 'waiting for queued status in the timeline';
     await expect(first.getByText('Visual check: queued')).toBeVisible({ timeout: 120_000 });
+    stage = 'waiting for the chat stream to end';
     await expect(log).toHaveAttribute('aria-busy', 'false');
-    stage = 'checking queued job and chat isolation';
-    const list = await (await api.get(chats, { headers })).json();
-    const { id } = list.find(chat => chat.title === title);
-    assert.match(id, /^[0-9a-f-]{36}$/);
-    const path = `${chats}/${id}/visual-jobs`;
-    const queuedResponse = await api.get(path, { headers });
-    assert.equal(queuedResponse.status(), 200);
-    assert.match(queuedResponse.headers()['cache-control'], /private.*no-store/);
-    const [queued] = await queuedResponse.json();
-    assert.match(queued.id, /^[0-9a-f-]{36}$/);
-    assert.deepEqual(queued, { id: queued.id, status: 'queued' });
-    assert.equal((await api.get(path)).status(), 401);
-    const created = await api.post('/api/users', {
-      headers,
-      data: { username: 'visual-queue-stranger', password: 'Synthetic-only-01!', role: 'user' },
-    });
-    assert.equal(created.status(), 200);
-    const strangerLogin = await api.post('/api/auth/login', {
-      data: { username: 'visual-queue-stranger', password: 'Synthetic-only-01!' },
-    });
-    assert.equal(strangerLogin.status(), 200);
-    const stranger = { authorization: `Bearer ${(await strangerLogin.json()).token}` };
-    assert.equal((await api.get(path, { headers: stranger })).status(), 404);
-    const another = await (
-      await api.post(chats, { headers, data: { title: 'Other chat' } })
-    ).json();
-    assert.deepEqual(
-      await (await api.get(`${chats}/${another.id}/visual-jobs`, { headers })).json(),
-      [],
+
+    const id = URL.parse(response.url())?.pathname.split('/').at(-2);
+    check('originating turn chat ID is a UUID', typeof id === 'string' && uuid.test(id), true);
+    const list = await json(
+      'reading owner chat history JSON',
+      await call('owner chat history status', 'get', chats, 200, { headers }),
     );
+    const matches = Array.isArray(list) ? list.filter(chat => chat?.id === id) : [];
+    check(
+      'originating chat appears once in owner history under its automatic title',
+      {
+        listIsArray: Array.isArray(list),
+        matches: matches.length,
+        titleMatches: matches[0]?.title === title,
+      },
+      { listIsArray: true, matches: 1, titleMatches: true },
+    );
+
+    const path = `${chats}/${id}/visual-jobs`;
+    const queuedResponse = await call('owner queued poll status', 'get', path, 200, { headers });
+    checkPrivate('owner queued poll cache policy', queuedResponse);
+    const queued = await json('reading owner queued poll JSON', queuedResponse);
+    check('owner queued poll returns one metadata-only job', jobSummary(queued), {
+      count: 1,
+      status: 'queued',
+      idValid: true,
+      idMatches: true,
+      metadataOnly: true,
+    });
+    const jobId = queued[0].id;
+    checkPrivate(
+      'anonymous denial cache policy',
+      await call('anonymous poll denied', 'get', path, 401),
+    );
+
+    const username = 'visual-queue-stranger';
+    const strangerPassword = 'Synthetic-only-01!';
+    const created = await json(
+      'reading stranger creation JSON',
+      await call('create stranger account', 'post', '/api/users', 200, {
+        headers,
+        data: { username, password: strangerPassword, role: 'user' },
+      }),
+    );
+    const strangerLogin = await json(
+      'reading stranger login JSON',
+      await call('login as stranger', 'post', '/api/auth/login', 200, {
+        data: { username, password: strangerPassword },
+      }),
+    );
+    check(
+      'stranger session binds to the created non-admin',
+      {
+        accountMatches: typeof created?.id === 'string' && strangerLogin?.user?.id === created.id,
+        roleMatches: strangerLogin?.user?.role === 'user',
+        tokenPresent: typeof strangerLogin?.token === 'string' && !!strangerLogin.token,
+      },
+      { accountMatches: true, roleMatches: true, tokenPresent: true },
+    );
+    const stranger = { authorization: `Bearer ${strangerLogin.token}` };
+    checkPrivate(
+      'foreign chat denial cache policy',
+      await call('foreign chat poll denied', 'get', path, 404, { headers: stranger }),
+    );
+
+    const another = await json(
+      'reading other chat JSON',
+      await call('create other owned chat', 'post', chats, 200, {
+        headers,
+        data: { title: 'Other chat' },
+      }),
+    );
+    check(
+      'other chat has a distinct UUID',
+      typeof another?.id === 'string' && uuid.test(another.id) && another.id !== id,
+      true,
+    );
+    const otherPoll = await call(
+      'other owned chat poll status',
+      'get',
+      `${chats}/${another.id}/visual-jobs`,
+      200,
+      { headers },
+    );
+    checkPrivate('other owned chat poll cache policy', otherPoll);
+    const otherJobs = await json('reading other owned chat poll JSON', otherPoll);
+    check(
+      'other owned chat contains no jobs',
+      Array.isArray(otherJobs) ? otherJobs.length : null,
+      0,
+    );
+    stage = 'closing originating chat tab';
     await first.close();
 
     stage = 'restarting fixture with worker';
     await restartWithWorker();
-    await expect
-      .poll(
-        async () => {
-          try {
-            return (await api.get('/api/heartbeat')).status();
-          } catch {
-            return 0;
-          }
-        },
-        { timeout: 60_000 },
-      )
-      .toBe(200);
-    stage = 'reopening chat and waiting for screenshot-ready';
+    await waitForServer('waiting for heartbeat after worker restart');
+    stage = 'reopening the originating chat from history';
     const beforeReopen = turnRequests;
     const reopened = await open();
-    await reopened.getByRole('button', { name: title, exact: true }).click();
+    await reopened.getByRole('button', { name: title, exact: true }).click({ timeout: 15_000 });
+    stage = 'waiting for screenshot-ready in the reopened chat';
     await expect(
       reopened.getByText('Visual check: screenshot-ready (not visually verified)'),
     ).toBeVisible({ timeout: 90_000 });
-    assert.equal(turnRequests, beforeReopen, 'Reopening chat replayed an assistant turn');
-    assert.deepEqual(await (await api.get(path, { headers })).json(), [
-      { id: queued.id, status: 'screenshot-ready' },
-    ]);
-    stage = 'checking board-revision invalidation';
+    check('reopening the chat sends no new turn', turnRequests - beforeReopen, 0);
+    const ready = await call('owner ready poll status', 'get', path, 200, { headers });
+    checkPrivate('owner ready poll cache policy', ready);
+    const readyJobs = await json('reading owner ready poll JSON', ready);
+    check('owner ready poll returns the original metadata-only job', jobSummary(readyJobs, jobId), {
+      count: 1,
+      status: 'screenshot-ready',
+      idValid: true,
+      idMatches: true,
+      metadataOnly: true,
+    });
+    stage = 'changing the saved board revision';
     // Deterministic revision change after render. Neither stale readiness nor pixels are exposed.
-    sql(`update board set revision = revision + 1 where board_id =
-      (select board_id from analyst_render_job where id = '${queued.id}'::uuid);`);
+    const changed = sql(`with changed as (
+      update board set revision = revision + 1 where board_id =
+        (select board_id from analyst_render_job where id = '${jobId}'::uuid)
+      returning 1
+    ) select count(*) from changed;`)
+      .split('\n')
+      .at(-1);
+    check(
+      'board revision update affects one row',
+      /^\d{1,8}$/.test(changed ?? '') ? Number(changed) : null,
+      1,
+    );
+    stage = 'waiting for stale status in the originating chat';
     await expect(reopened.getByText('Visual check: stale')).toBeVisible({ timeout: 15_000 });
-    assert.equal((await api.get(path, { headers: stranger })).status(), 404);
-    assert.equal(
-      sql(`select status || ':' || (pixels is null) from analyst_render_job
-      where id = '${queued.id}'::uuid;`)
-        .split('\n')
-        .at(-1),
-      'stale:true',
+    const stale = await call('owner stale poll status', 'get', path, 200, { headers });
+    checkPrivate('owner stale poll cache policy', stale);
+    const staleJobs = await json('reading owner stale poll JSON', stale);
+    check('owner stale poll returns the original metadata-only job', jobSummary(staleJobs, jobId), {
+      count: 1,
+      status: 'stale',
+      idValid: true,
+      idMatches: true,
+      metadataOnly: true,
+    });
+    await call('foreign chat poll still denied after invalidation', 'get', path, 404, {
+      headers: stranger,
+    });
+    stage = 'reading the stale database row without pixels';
+    const row = sql(`select status || ':' || (pixels is null) from analyst_render_job
+      where id = '${jobId}'::uuid;`)
+      .split('\n')
+      .at(-1);
+    const [status, pixelsCleared] = row?.split(':') ?? [];
+    check(
+      'database records stale and has purged pixels',
+      {
+        status: jobStatuses.includes(status) ? status : null,
+        pixelsCleared: pixelsCleared === 'true',
+      },
+      { status: 'stale', pixelsCleared: true },
     );
     console.log(
       'Ticket 01: real chat queued, tab closed, built server restarted, restricted screenshot-ready, private polling, stale revision denied',
@@ -216,12 +381,13 @@ export async function testVisualQueue({ port, databaseUrl, restartWithWorker }) 
               body => ({
                 composerPresent: !!body.querySelector('textarea[aria-label="Message Assistant"]'),
                 sendDisabled:
-                  body.querySelector('button[aria-label="Send message"]')
+                  body
+                    .querySelector('button[aria-label="Send message"]')
                     ?.matches(':disabled, [aria-disabled="true"]') ?? null,
                 busy: body.querySelector('[role="log"]')?.getAttribute('aria-busy') === 'true',
                 alerts: body.querySelectorAll('[role="alert"]').length,
-                jobs: ['queued', 'rendering', 'screenshot-ready', 'stale', 'failed'].filter(status =>
-                  body.querySelector(`[data-visual-job-status="${status}"]`),
+                jobs: ['queued', 'rendering', 'screenshot-ready', 'stale', 'failed'].filter(
+                  status => body.querySelector(`[data-visual-job-status="${status}"]`),
                 ),
               }),
               undefined,
@@ -229,7 +395,10 @@ export async function testVisualQueue({ port, databaseUrl, restartWithWorker }) 
             )
             .catch(() => null)
         : null;
-    console.error('[ticket01-fixture]', JSON.stringify({ stage, network, turnRequests, issues, ui }));
+    console.error(
+      '[ticket01-fixture]',
+      JSON.stringify({ stage, failureCheck, apiStatuses, network, turnRequests, issues, ui }),
+    );
     // Playwright call logs can include raw browser output or request identifiers.
     const failure = error?.name === 'TimeoutError' ? 'timed out' : 'failed';
     throw new Error(`Ticket 01 browser fixture ${failure} while ${stage}; see [ticket01-fixture]`);
