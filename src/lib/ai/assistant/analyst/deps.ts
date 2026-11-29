@@ -28,6 +28,7 @@ import {
 import {
   createBubblewrapLauncher,
   createDockerLauncher,
+  createLandlockLauncher,
   isRestrictedLauncher,
 } from '@/lib/analyst-verifier/launcher.mjs';
 import { getUserTask } from './task';
@@ -269,14 +270,17 @@ export async function prepareVerifierWidgets(
 /** Both the flag AND a trusted registered restricted launcher are required; otherwise null. */
 export function verifierLauncher() {
   if (!isAnalystVerifierEnabled()) return null;
-  // Trusted bootstrap only. Explicit Bubblewrap mode must never reuse a Docker registration.
+  // Trusted bootstrap only. Explicit native modes never reuse another backend's registration.
   const mode = process.env.AI_ANALYST_VERIFIER_LAUNCHER;
   const registered = isolatedLauncher();
-  if (mode === 'bubblewrap') {
+  if (mode === 'bubblewrap' || mode === 'landlock') {
     if (registered) return isRestrictedLauncher(registered, mode) ? registered : null;
+    const runtime = process.env.AI_ANALYST_VERIFIER_RUNTIME;
     try {
       registerIsolatedLauncher(
-        createBubblewrapLauncher({ runtime: process.env.AI_ANALYST_VERIFIER_RUNTIME }),
+        mode === 'landlock'
+          ? createLandlockLauncher({ runtime, cgroup: process.env.AI_ANALYST_VERIFIER_CGROUP })
+          : createBubblewrapLauncher({ runtime }),
       );
     } catch {
       // No host paths/secrets in request results. Operators run the documented preflight.

@@ -91,10 +91,12 @@ function readMetadata(path) {
   }
 }
 
-function stage(target, browsers) {
-  assertBubblewrapHost();
+function stage(target, browsers, backend) {
+  if (backend === 'bubblewrap') assertBubblewrapHost();
+  else if (process.platform !== 'linux' || process.arch !== 'x64' || !process.getuid())
+    throw new Error('Landlock staging requires an unprivileged Linux x86-64 account');
   if (
-    typeof process.execve !== 'function' ||
+    (backend === 'bubblewrap' && typeof process.execve !== 'function') ||
     !isAbsolute(target) ||
     !isAbsolute(browsers) ||
     realpathSync(dirname(target)) !== dirname(target)
@@ -111,6 +113,13 @@ function stage(target, browsers) {
   ).revision;
   if (typeof revision !== 'string' || !/^\d+$/.test(revision))
     throw new Error('Browser revision refused');
+  if (
+    backend === 'landlock' &&
+    !/^\/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*\/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(target)
+  )
+    throw new Error(
+      'Landlock stage requires a canonical path without spaces or XML metacharacters',
+    );
   const browser = `chromium_headless_shell-${revision}`;
   const browserTree = join(browsers, browser);
   const shell = 'chrome-headless-shell-linux64';
@@ -181,6 +190,33 @@ function stage(target, browsers) {
       copy(join(checkout, path), join(root, path));
     copy(join(checkout, 'scripts/ai/verifier/bubblewrap-guard.mjs'), join(scratch, 'guard.mjs'));
     writeFileSync(join(scratch, 'seccomp.bpf'), socketFilter(), { mode: 0o644 });
+    if (backend === 'landlock') {
+      writeFileSync(
+        join(root, 'etc/fonts/landlock.conf'),
+        `<?xml version="1.0"?><fontconfig><dir>${target}/root/fonts</dir><cachedir prefix="xdg">fontconfig</cachedir></fontconfig>\n`,
+        { mode: 0o644 },
+      );
+      const compiled = spawnSync(
+        '/usr/bin/cc',
+        [
+          '-std=c17',
+          '-O2',
+          '-Wall',
+          '-Wextra',
+          '-Werror',
+          '-fPIE',
+          '-pie',
+          '-Wl,-z,relro,-z,now',
+          `-DLANDLOCK_CHROME_PATH="browsers/${browser}/${shell}/chrome-headless-shell"`,
+          '-o',
+          join(scratch, 'landlock-guard'),
+          join(checkout, 'scripts/ai/verifier/landlock-guard.c'),
+        ],
+        { env: host, stdio: 'inherit', timeout: 30_000 },
+      );
+      if (compiled.status !== 0) throw new Error('Unable to compile the native Landlock guard');
+      chmodSync(join(scratch, 'landlock-guard'), 0o755);
+    }
     writeFileSync(join(scratch, 'READY'), RUNTIME_MARKER, { mode: 0o644 });
     chmodSync(scratch, 0o755);
     // Never overwrite a deployed stage. Reserve the absent path, then atomically replace
@@ -197,7 +233,15 @@ function stage(target, browsers) {
   }
 }
 
-if (process.argv.length !== 4)
-  throw new Error('Usage: stage-bubblewrap.mjs /absolute/new-runtime /absolute/playwright-cache');
-stage(process.argv[2], process.argv[3]);
-console.log('Bubblewrap runtime staged; run the supported-host proof before use.');
+const [target, browsers, backend = 'bubblewrap'] = process.argv.slice(2);
+if (
+  !target ||
+  !browsers ||
+  !['bubblewrap', 'landlock'].includes(backend) ||
+  process.argv.length > 5
+)
+  throw new Error(
+    'Usage: stage-bubblewrap.mjs /absolute/new-runtime /absolute/playwright-cache [bubblewrap|landlock]',
+  );
+stage(target, browsers, backend);
+console.log(`${backend} runtime staged; run the supported-host proof before use.`);

@@ -1,0 +1,287 @@
+// Linux x86-64, Landlock ABI >= 4. Trusted parent retains only the job cgroup controls;
+// the child closes those descriptors before applying irreversible filters and execing Node.
+// glibc's documented feature-test macro, not an application identifier.
+// pi-lens-ignore: no-reserved-identifiers
+#define _GNU_SOURCE 1
+#ifndef LANDLOCK_CHROME_PATH
+#define LANDLOCK_CHROME_PATH "browsers/unstaged/chrome-headless-shell"
+#endif
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/audit.h>
+#include <linux/capability.h>
+#include <linux/filter.h>
+#include <linux/landlock.h>
+#include <linux/seccomp.h>
+#include <linux/magic.h>
+#include <poll.h>
+#include <sched.h>
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/timerfd.h>
+#include <sys/vfs.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+typedef char require_native_word_size[(sizeof(long) == 8) ? 1 : -1];
+
+#define ARRAY(a) (sizeof(a) / sizeof((a)[0]))
+#define ERRNO(e) (SECCOMP_RET_ERRNO | (e))
+#define FIELD(x) offsetof(struct seccomp_data, x)
+#define EQ(n, yes, no) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (n), (yes), (no))
+#define LOAD(x) BPF_STMT(BPF_LD | BPF_W | BPF_ABS, FIELD(x))
+#define RET(n) BPF_STMT(BPF_RET | BPF_K, (n))
+#define ALLOW(n) EQ(SYS_##n, 0, 1), RET(SECCOMP_RET_ALLOW)
+
+// Deliberately allowlist. In particular no socket/connect/bind,
+// namespace changes, pidfd/ptrace/process_vm/kill, keyring, io_uring, file metadata mutations,
+// SysV/POSIX IPC, mount APIs or input device access. AF_UNIX socketpair is unnamed and private.
+static int seccomp_policy(void) {
+    const unsigned ns = CLONE_NEWCGROUP | CLONE_NEWIPC | CLONE_NEWNET | CLONE_NEWNS |
+                        CLONE_NEWPID | CLONE_NEWUSER | CLONE_NEWUTS | CLONE_PTRACE | CLONE_PARENT;
+    struct sock_filter filter[] = {
+        LOAD(arch), EQ(AUDIT_ARCH_X86_64, 1, 0), RET(SECCOMP_RET_KILL_PROCESS),
+        LOAD(nr), BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x40000000U, 0, 1), RET(ERRNO(ENOSYS)),
+        EQ(SYS_clone3, 0, 1), RET(ERRNO(ENOSYS)), // glibc falls back to filtered clone
+        EQ(SYS_clone, 0, 4), LOAD(args[0]),
+        BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, ns, 0, 1), RET(ERRNO(EPERM)), RET(SECCOMP_RET_ALLOW),
+        EQ(SYS_socketpair, 0, 4), LOAD(args[0]), EQ(AF_UNIX, 1, 0), RET(ERRNO(EPERM)), RET(SECCOMP_RET_ALLOW),
+        // Self only. Hard limits cannot be raised under the zeroed capabilities.
+        EQ(SYS_prlimit64, 0, 4), LOAD(args[0]), EQ(0, 1, 0), RET(ERRNO(EPERM)), RET(SECCOMP_RET_ALLOW),
+        EQ(SYS_setpriority, 0, 7), LOAD(args[0]), EQ(PRIO_PROCESS, 1, 0), RET(ERRNO(EPERM)),
+        LOAD(args[1]), EQ(0, 1, 0), RET(ERRNO(EPERM)), RET(SECCOMP_RET_ALLOW),
+        EQ(SYS_prctl, 0, 10), LOAD(args[0]), EQ(PR_GET_NAME, 7, 0), EQ(PR_SET_NAME, 6, 0),
+        EQ(PR_SET_VMA, 5, 0), EQ(PR_GET_NO_NEW_PRIVS, 4, 0), EQ(PR_SET_NO_NEW_PRIVS, 3, 0),
+        EQ(PR_CAPBSET_READ, 2, 0), EQ(PR_GET_DUMPABLE, 1, 0), RET(ERRNO(EPERM)), RET(SECCOMP_RET_ALLOW),
+        // Chromium uses sendto with a NULL destination on connected private socketpairs.
+        EQ(SYS_sendto, 0, 7), LOAD(args[4]), EQ(0, 1, 0), RET(ERRNO(EPERM)),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, FIELD(args[4]) + 4),
+        EQ(0, 1, 0), RET(ERRNO(EPERM)), RET(SECCOMP_RET_ALLOW),
+        ALLOW(capget), ALLOW(capset),
+        // No async-I/O owner/signal setters: those can target other same-UID processes.
+        EQ(SYS_fcntl, 0, 10), LOAD(args[1]), EQ(F_DUPFD, 7, 0), EQ(F_DUPFD_CLOEXEC, 6, 0),
+        EQ(F_GETFD, 5, 0), EQ(F_SETFD, 4, 0), EQ(F_GETFL, 3, 0), EQ(F_SETFL, 2, 0),
+        EQ(F_ADD_SEALS, 1, 0), RET(ERRNO(EPERM)), RET(SECCOMP_RET_ALLOW),
+        EQ(SYS_ioctl, 0, 8), LOAD(args[1]), EQ(FIONREAD, 5, 0), EQ(FIONBIO, 4, 0),
+        EQ(TIOCGWINSZ, 3, 0), EQ(TCGETS, 2, 0), EQ(FIOCLEX, 1, 0),
+        RET(ERRNO(EPERM)), RET(SECCOMP_RET_ALLOW),
+        ALLOW(read), ALLOW(write), ALLOW(readv), ALLOW(writev), ALLOW(pread64), ALLOW(pwrite64),
+        ALLOW(preadv), ALLOW(pwritev), ALLOW(preadv2), ALLOW(pwritev2), ALLOW(lseek), ALLOW(close),
+        ALLOW(close_range), ALLOW(open), ALLOW(openat), ALLOW(openat2), ALLOW(creat), ALLOW(fstat),
+        ALLOW(stat), ALLOW(lstat), ALLOW(newfstatat), ALLOW(statx), ALLOW(access), ALLOW(faccessat),
+        ALLOW(faccessat2), ALLOW(readlink), ALLOW(readlinkat), ALLOW(getdents), ALLOW(getdents64),
+        ALLOW(getcwd), ALLOW(chdir), ALLOW(fchdir), ALLOW(statfs), ALLOW(fstatfs),
+        ALLOW(unlink), ALLOW(unlinkat), ALLOW(rmdir), ALLOW(mkdir), ALLOW(mkdirat), ALLOW(rename),
+        ALLOW(renameat), ALLOW(renameat2), ALLOW(link), ALLOW(linkat), ALLOW(ftruncate), ALLOW(truncate),
+        ALLOW(fallocate), ALLOW(fsync), ALLOW(fdatasync), ALLOW(umask), ALLOW(flock),
+        ALLOW(mmap), ALLOW(mprotect), ALLOW(munmap), ALLOW(mremap), ALLOW(madvise), ALLOW(brk),
+        ALLOW(msync), ALLOW(mincore), ALLOW(memfd_create),
+        ALLOW(pipe), ALLOW(pipe2), ALLOW(dup), ALLOW(dup2), ALLOW(dup3),
+        ALLOW(epoll_create), ALLOW(epoll_create1), ALLOW(epoll_ctl), ALLOW(epoll_wait), ALLOW(epoll_pwait),
+        ALLOW(epoll_pwait2), ALLOW(poll), ALLOW(ppoll), ALLOW(pselect6), ALLOW(select),
+        ALLOW(eventfd), ALLOW(eventfd2), ALLOW(timerfd_create), ALLOW(timerfd_settime), ALLOW(timerfd_gettime),
+        ALLOW(shutdown), ALLOW(getsockopt), ALLOW(setsockopt), ALLOW(getsockname), ALLOW(getpeername),
+        ALLOW(sendmsg), ALLOW(recvmsg), ALLOW(recvfrom), ALLOW(recvmmsg), ALLOW(sendmmsg),
+        ALLOW(fork), ALLOW(vfork), ALLOW(execve), ALLOW(execveat), ALLOW(wait4), ALLOW(waitid),
+        ALLOW(exit), ALLOW(exit_group), ALLOW(setsid), ALLOW(getsid), ALLOW(getpgid), ALLOW(getpgrp),
+        ALLOW(getpid), ALLOW(gettid), ALLOW(getppid), ALLOW(getuid), ALLOW(getgid), ALLOW(geteuid),
+        ALLOW(getegid), ALLOW(getgroups), ALLOW(getresuid), ALLOW(getresgid), ALLOW(getrlimit), ALLOW(getrusage),
+        ALLOW(rt_sigaction), ALLOW(rt_sigprocmask), ALLOW(rt_sigreturn), ALLOW(rt_sigsuspend),
+        ALLOW(rt_sigtimedwait), ALLOW(rt_sigpending), ALLOW(sigaltstack), ALLOW(signalfd4),
+        ALLOW(sched_yield), ALLOW(sched_getparam), ALLOW(sched_getscheduler),
+        ALLOW(sched_get_priority_min), ALLOW(sched_get_priority_max), ALLOW(sched_getaffinity),
+        ALLOW(getpriority), ALLOW(getcpu), ALLOW(futex), ALLOW(futex_waitv), ALLOW(set_robust_list),
+        ALLOW(set_tid_address), ALLOW(rseq), ALLOW(membarrier), ALLOW(arch_prctl),
+        ALLOW(gettimeofday), ALLOW(clock_gettime), ALLOW(clock_getres), ALLOW(clock_nanosleep),
+        ALLOW(nanosleep), ALLOW(time), ALLOW(times), ALLOW(getitimer), ALLOW(setitimer),
+        ALLOW(uname), ALLOW(sysinfo), ALLOW(getrandom), ALLOW(restart_syscall),
+        RET(ERRNO(EPERM)),
+    };
+    struct sock_fprog prog = { .len = ARRAY(filter), .filter = filter };
+    return syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog);
+}
+
+static int abi(void) {
+    return syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
+}
+
+static int rule(int rules, const char *path, uint64_t access, int optional) {
+    int fd = open(path, O_PATH | O_CLOEXEC);
+    if (fd == -1) return optional && errno == ENOENT ? 0 : -1;
+    struct landlock_path_beneath_attr attr = { .allowed_access = access, .parent_fd = fd };
+    int result = syscall(SYS_landlock_add_rule, rules, LANDLOCK_RULE_PATH_BENEATH, &attr, 0);
+    close(fd);
+    return result;
+}
+
+#define FILE_READ LANDLOCK_ACCESS_FS_READ_FILE
+#define DIR_READ LANDLOCK_ACCESS_FS_READ_DIR
+#define EXEC LANDLOCK_ACCESS_FS_EXECUTE
+#define FILE_WRITE LANDLOCK_ACCESS_FS_WRITE_FILE
+#define TEMP_ACCESS (FILE_READ | DIR_READ | FILE_WRITE | LANDLOCK_ACCESS_FS_TRUNCATE | \
+    LANDLOCK_ACCESS_FS_REMOVE_DIR | LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_MAKE_DIR | \
+    LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_REFER)
+
+static int filesystem(const char *stage, const char *scratch, const char *node, const char *browser) {
+    // ABI 4 recognizes the first 15 FS and both TCP rights. TCP has no permitted ports.
+    const struct { uint64_t fs, net; } rights = { (1ULL << 15) - 1, 3 };
+    int rules = syscall(SYS_landlock_create_ruleset, &rights, sizeof(rights), 0);
+    if (rules == -1) return -1;
+    const char *loader = "/lib64/ld-linux-x86-64.so.2";
+    const char *info[] = { "/proc/cpuinfo", "/proc/meminfo", "/proc/stat", "/proc/uptime",
+        "/proc/sys/kernel/random/uuid", "/sys/devices/system/cpu/online",
+        "/sys/devices/system/cpu/possible", "/sys/devices/system/cpu/present" };
+    int ok = rule(rules, stage, FILE_READ | DIR_READ, 0) == 0 &&
+        rule(rules, scratch, TEMP_ACCESS, 0) == 0 &&
+        rule(rules, node, FILE_READ | EXEC, 0) == 0 &&
+        rule(rules, browser, FILE_READ | EXEC, 0) == 0 &&
+        rule(rules, loader, FILE_READ | EXEC, 0) == 0 &&
+        rule(rules, "/proc", DIR_READ, 0) == 0 &&
+        rule(rules, "/dev/null", FILE_READ | FILE_WRITE, 0) == 0 &&
+        rule(rules, "/dev/urandom", FILE_READ, 0) == 0;
+    for (size_t i = 0; ok && i < ARRAY(info); ++i) ok = rule(rules, info[i], FILE_READ, 1) == 0;
+    int result = ok ? syscall(SYS_landlock_restrict_self, rules, 0) : -1;
+    close(rules);
+    return result;
+}
+
+static int limit(int which, rlim_t value) {
+    const struct rlimit lim = { value, value };
+    return setrlimit(which, &lim);
+}
+
+static int write_control(int fd, const char *value) {
+    size_t len = strlen(value);
+    ssize_t result;
+    do result = write(fd, value, len); while (result < 0 && errno == EINTR);
+    return result == (ssize_t)len ? 0 : -1;
+}
+
+static int cleanup_group(int killfd, int life) {
+    int killed = write_control(killfd, "1");
+    // A pidfd prevents signalling an unrelated process if the numeric PID was recycled.
+    if (life >= 0) syscall(SYS_pidfd_send_signal, life, SIGKILL, NULL, 0);
+    // The parent is a subreaper. The independent JS side checks cgroup.events too.
+    const struct timespec pause = { .tv_nsec = 20000000 };
+    for (int i = 0; i < 80; ++i) {
+        while (waitpid(-1, NULL, WNOHANG) > 0) {}
+        if (errno == ECHILD) return killed;
+        nanosleep(&pause, NULL);
+    }
+    return -1;
+}
+
+static int arm(int seconds) {
+    int fd = timerfd_create(CLOCK_BOOTTIME, TFD_CLOEXEC);
+    struct itimerspec expiry = { .it_value = { .tv_sec = seconds } };
+    if (fd < 0 || timerfd_settime(fd, 0, &expiry, NULL)) return -1;
+    return fd;
+}
+
+static volatile sig_atomic_t stopping;
+static void stop(int unused) { (void)unused; stopping = 1; }
+
+static int drop_caps(void) {
+    const uint32_t capability_abi_v3 = 0x20080522; // Linux UAPI capability.h
+    struct __user_cap_header_struct header = { .version = capability_abi_v3 };
+    struct __user_cap_data_struct data[2] = {{0}, {0}};
+    return prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) ||
+           syscall(SYS_capset, &header, &data);
+}
+
+static int worker(int parent, const char *stage, const char *scratch, char **argv) {
+    char node[4096], browser[4096], libs[4096], fonts[4096], conf[4096], browsers[4096];
+    // The stager creates a fixed canonical browser entry with no symlinks.
+    if (strlen(stage) >= 3500) return -1;
+    snprintf(node, sizeof(node), "%s/bin/node", stage);
+    snprintf(browser, sizeof(browser), "%s/%s", stage, LANDLOCK_CHROME_PATH);
+    snprintf(libs, sizeof(libs), "%s/lib", stage);
+    snprintf(fonts, sizeof(fonts), "%s/etc/fonts/landlock.conf", stage);
+    snprintf(conf, sizeof(conf), "%s/etc/empty", stage);
+    snprintf(browsers, sizeof(browsers), "%s/browsers", stage);
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent ||
+        syscall(SYS_close_range, 3U, ~0U, 0) || chdir(stage) || clearenv() ||
+        setenv("HOME", scratch, 1) || setenv("TMPDIR", scratch, 1) ||
+        setenv("XDG_CACHE_HOME", scratch, 1) || setenv("XDG_CONFIG_HOME", scratch, 1) ||
+        setenv("FONTCONFIG_FILE", fonts, 1) || setenv("FONTCONFIG_PATH", scratch, 1) ||
+        setenv("OPENSSL_CONF", conf, 1) || setenv("LD_LIBRARY_PATH", libs, 1) ||
+        setenv("PLAYWRIGHT_BROWSERS_PATH", browsers, 1) ||
+        setenv("PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS", "1", 1) || setenv("LANG", "C.UTF-8", 1) ||
+        limit(RLIMIT_CORE, 0) || limit(RLIMIT_FSIZE, 64 * 1024 * 1024) || limit(RLIMIT_NOFILE, 1024) ||
+        prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || drop_caps() || filesystem(stage, scratch, node, browser) ||
+        seccomp_policy()) return -1;
+    argv[0] = node; // caller passes a writable argv vector with one reserved element
+    execv(node, argv);
+    return -1;
+}
+
+int main(int argc, char **argv) {
+    if (getuid() == 0 || getuid() != geteuid() || getgid() != getegid() || abi() < 4) return 125;
+    if (argc == 2 && !strcmp(argv[1], "--preflight")) {
+        const struct { uint64_t fs, net; } rights = { (1ULL << 15) - 1, 3 };
+        int rules = syscall(SYS_landlock_create_ruleset, &rights, sizeof(rights), 0);
+        if (rules < 0 || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
+            syscall(SYS_landlock_restrict_self, rules, 0) || close(rules) || seccomp_policy()) return 125;
+        if (socket(AF_INET, SOCK_STREAM, 0) != -1 || errno != EPERM) return 125;
+        if (kill(getpid(), 0) != -1 || errno != EPERM) return 125;
+        return open("/proc/self/status", O_RDONLY) == -1 && errno == EACCES ? 0 : 125;
+    }
+    if (argc < 7) return 125;
+    int app = atoi(argv[1]), seconds = atoi(argv[5]);
+    char *group = argv[2], *scratch = argv[3], *stage = argv[4];
+    struct statfs cg, tmp;
+    struct sigaction action = { .sa_handler = stop };
+    sigemptyset(&action.sa_mask);
+    if (app <= 1 || seconds < 1 || seconds > 45 || getppid() != app ||
+        sigaction(SIGTERM, &action, NULL) || sigaction(SIGINT, &action, NULL) ||
+        prctl(PR_SET_PDEATHSIG, SIGTERM) || getppid() != app || prctl(PR_SET_CHILD_SUBREAPER, 1) ||
+        setsid() == -1 || statfs(group, &cg) || cg.f_type != CGROUP2_SUPER_MAGIC ||
+        statfs(scratch, &tmp) || tmp.f_type != TMPFS_MAGIC) return 125;
+    // Guard control/cgroup fds must never be acquired via /proc/<pid>/fd by a same-UID child.
+    if (prctl(PR_SET_DUMPABLE, 0) || syscall(SYS_close_range, 3U, ~0U, 0)) return 125;
+    int dir = open(group, O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    int move = openat(dir, "cgroup.procs", O_WRONLY | O_CLOEXEC);
+    int killfd = openat(dir, "cgroup.kill", O_WRONLY | O_CLOEXEC);
+    int deadline_fd = arm(seconds), ready[2];
+    if (dir < 0 || move < 0 || killfd < 0 || deadline_fd < 0 || pipe2(ready, O_CLOEXEC) || stopping) return 125;
+    pid_t parent = getpid(), child = fork();
+    if (child == 0) {
+        close(ready[1]);
+        char go;
+        if (read(ready[0], &go, 1) == 1 && go == 'y') worker(parent, stage, scratch, &argv[5]);
+        _exit(125);
+    }
+    close(ready[0]);
+    char pid[32];
+    snprintf(pid, sizeof(pid), "%d", child);
+    // Never execute the worker before it's charged to the per-job cgroup.
+    int life = child > 0 ? syscall(SYS_pidfd_open, child, 0) : -1;
+    if (life < 0 || write_control(move, pid) || stopping || write_control(ready[1], "y")) {
+        close(ready[1]); // a child not yet moved sees EOF and cannot execute
+        cleanup_group(killfd, life);
+        return 125;
+    }
+    close(ready[1]);
+    close(move);
+    int status = 0, done = 0;
+    struct pollfd timer = { .fd = deadline_fd, .events = POLLIN };
+    while (!stopping) {
+        pid_t waited = waitpid(child, &status, WNOHANG);
+        if (waited == child) { done = 1; break; }
+        if (waited < 0 && errno != EINTR) break;
+        if (poll(&timer, 1, 30) > 0) break;
+    }
+    if (cleanup_group(killfd, life)) return 125;
+    return done && WIFEXITED(status) ? WEXITSTATUS(status) : 124;
+}

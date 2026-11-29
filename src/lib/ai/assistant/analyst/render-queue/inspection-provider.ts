@@ -87,8 +87,9 @@ export async function configuredVisionProvider(): Promise<VisionProvider | null>
       '@/lib/ai/assistant/analyst/render-queue/offline-vision.mjs'
     );
     // Select a known profile from trusted fixture configuration, never from the image batch.
+    const launcher = process.env.AI_ANALYST_VERIFIER_LAUNCHER;
     const profile =
-      process.env.AI_ANALYST_VERIFIER_LAUNCHER === 'bubblewrap' ? '12-widget' : 'single-card';
+      launcher === 'bubblewrap' || launcher === 'landlock' ? '12-widget' : 'single-card';
     return {
       allowed,
       async inspect(panels, signal) {

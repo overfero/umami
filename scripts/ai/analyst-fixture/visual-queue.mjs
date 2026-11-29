@@ -68,6 +68,7 @@ export async function testVisualQueue({
   databaseUrl,
   restartWithWorker,
   dockerFree = false,
+  backend = 'Bubblewrap',
   inspect = false,
 }) {
   const schema = fixtureSchema(databaseUrl);
@@ -486,7 +487,7 @@ export async function testVisualQueue({
     );
     console.log(
       dockerFree
-        ? 'Ticket 04: real Bubblewrap render, complete 12-widget controlled inspection, one durable originating chat result, stale revision denied'
+        ? `Ticket 04: real ${backend} render, complete 12-widget controlled inspection, one durable originating chat result, stale revision denied`
         : inspect
           ? 'Ticket 02: real restricted render, controlled vision, one durable originating chat result with tab closed, stale revision denied'
           : 'Ticket 01: real chat queued, tab closed, built server restarted, restricted screenshot-ready, private polling, stale revision denied',

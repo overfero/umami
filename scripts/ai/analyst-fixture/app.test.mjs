@@ -165,6 +165,26 @@ test('Bubblewrap restart enables both independent workers without live provider 
     assert.equal(env[key], undefined);
 });
 
+test('Landlock fixture selects only the staged runtime and delegated cgroup', () => {
+  const env = fixtureEnv({
+    dir: '/fixture',
+    verifier: true,
+    verifierRuntime: '/stage',
+    verifierImage: 'wrong-image',
+    verifierCgroup: '/sys/fs/cgroup/owned',
+    built: true,
+    visualQueue: true,
+    inspect: true,
+    renderWorker: true,
+  });
+  assert.equal(env.AI_ANALYST_VERIFIER_LAUNCHER, 'landlock');
+  assert.equal(env.AI_ANALYST_VERIFIER_RUNTIME, '/stage');
+  assert.equal(env.AI_ANALYST_VERIFIER_CGROUP, '/sys/fs/cgroup/owned');
+  assert.equal(env.AI_ANALYST_VERIFIER_IMAGE, undefined);
+  assert.equal(env.AI_ANALYST_INSPECTION_WORKER_ENABLED, 'true');
+  assert.equal(env.AI_PROVIDER_KEY, undefined);
+});
+
 test('systemTemp ignores $TMPDIR (e.g. repo scratch) and refuses discovery ancestors', () => {
   const saved = process.env.TMPDIR;
   process.env.TMPDIR = resolve('.');

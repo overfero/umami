@@ -7,6 +7,12 @@ import { spawn as nodeSpawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { startBubblewrap, validateBubblewrapRuntime, WORKER } from './bubblewrap.mjs';
+import {
+  LANDLOCK_WORKER,
+  startLandlock,
+  validateLandlockCgroup,
+  validateLandlockRuntime,
+} from './landlock.mjs';
 
 export const VERIFIER_IMAGE = 'umami-analyst-verifier:local';
 /** Never resolvable: the container has no network; requests to it are intercepted in-browser. */
@@ -158,10 +164,21 @@ export function createDockerLauncher({ spawn = nodeSpawn, image = VERIFIER_IMAGE
 /** Trusted opt-in Linux runtime. The worker entrypoint and origin are never user-selectable. */
 export function createBubblewrapLauncher({ runtime }) {
   const stage = validateBubblewrapRuntime(runtime);
+  return nativeLauncher('bubblewrap', () => startBubblewrap(stage, [WORKER]));
+}
+
+/** @param {{ runtime?: string, cgroup?: string }} [options] */
+export function createLandlockLauncher({ runtime, cgroup } = {}) {
+  const stage = validateLandlockRuntime(runtime);
+  const root = validateLandlockCgroup(cgroup);
+  return nativeLauncher('landlock', () => startLandlock(stage, root, [LANDLOCK_WORKER]));
+}
+
+function nativeLauncher(kind, start) {
   const launcher = Object.freeze({
     origin: VERIFIER_ORIGIN,
     launch() {
-      const { proc, cleanup } = startBubblewrap(stage, [WORKER]);
+      const { proc, cleanup } = start();
       const child = new EventEmitter();
       let fragments = [];
       let bytes = 0;
@@ -207,6 +224,6 @@ export function createBubblewrapLauncher({ runtime }) {
       });
     },
   });
-  launchers.set(launcher, 'bubblewrap');
+  launchers.set(launcher, kind);
   return launcher;
 }

@@ -1,0 +1,39 @@
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { validateLandlockCgroup } from '../../../src/lib/analyst-verifier/landlock.mjs';
+
+const dir = mkdtempSync('/tmp/umami-landlock-preflight-');
+try {
+  if (process.platform !== 'linux' || process.arch !== 'x64' || !process.getuid())
+    throw new Error('Requires unprivileged Linux x86-64');
+  const guard = join(dir, 'guard');
+  const source = fileURLToPath(new URL('./landlock-guard.c', import.meta.url));
+  const built = spawnSync(
+    '/usr/bin/cc',
+    ['-std=c17', '-Wall', '-Wextra', '-Werror', '-o', guard, source],
+    {
+      env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' },
+      timeout: 30_000,
+      stdio: 'inherit',
+    },
+  );
+  if (built.status !== 0) throw new Error('Cannot compile native guard');
+  const smoke = spawnSync(guard, ['--preflight'], { timeout: 3000, stdio: 'ignore' });
+  if (smoke.status !== 0) throw new Error('Landlock ABI >= 4 and seccomp enforcement required');
+  console.log('Landlock and seccomp primitive checks passed; not a worker or cgroup proof.');
+  if (process.argv[2] !== undefined) {
+    try {
+      validateLandlockCgroup(process.argv[2]);
+    } catch {
+      throw new Error('No usable delegated cpu/memory/pids cgroup subtree; no fallback');
+    }
+    console.log('Delegation layout check passed; run the complete worker proof next.');
+  }
+} catch (error) {
+  console.error(`Landlock preflight failed: ${error.message}`);
+  process.exitCode = 1;
+} finally {
+  rmSync(dir, { recursive: true, force: true });
+}

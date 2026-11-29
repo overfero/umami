@@ -83,6 +83,14 @@ const namespaceArgs = [
 export function validateBubblewrapRuntime(runtime) {
   try {
     assertBubblewrapHost();
+    return validateStagedRuntime(runtime);
+  } catch {
+    throw unavailable();
+  }
+}
+
+export function validateStagedRuntime(runtime) {
+  try {
     // Require an operator-controlled canonical directory, not the app root or a mutable symlink.
     if (
       !/^\/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*\/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(runtime ?? '') ||

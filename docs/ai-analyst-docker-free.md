@@ -1,5 +1,6 @@
 # Docker-free Linux Analyst visual verification (Ticket 04)
 
+This is the Bubblewrap lane. Where new namespaces are unavailable, see the separate [Landlock + seccomp lane](ai-analyst-landlock.md).
 `bubblewrap` is an explicit, server-only launcher selection. It runs the existing verifier worker and PNG protocol; it does not enable vision, change authority checks, or turn `screenshot-ready` into inspection. Docker remains a separate, optional selection. Bubblewrap failure has no Docker, plain Chromium, setuid, or privileged fallback.
 
 ## 1. Check the host before installing or building anything

@@ -25,6 +25,10 @@ import { provisionFixtureDatabase, cleanupFixtureDatabase } from './database.mjs
 import { fixtureSchema } from '../../../src/lib/ai/fixture-database.mjs';
 import { withOwnedFixtureStartup, validateFixturePorts } from './startup.mjs';
 import { validateBubblewrapRuntime } from '../../../src/lib/analyst-verifier/bubblewrap.mjs';
+import {
+  validateLandlockRuntime,
+  validateLandlockCgroup,
+} from '../../../src/lib/analyst-verifier/landlock.mjs';
 
 export const FIXTURE_DATABASE =
   'postgresql://ai_synthetic@127.0.0.1:25432/ai_synthetic?schema=analyst_fixture';
@@ -197,6 +201,7 @@ export function fixtureEnv({
   databaseUrl = FIXTURE_DATABASE,
   verifierImage = undefined,
   verifierRuntime = undefined,
+  verifierCgroup = undefined,
   visualQueue = false,
   renderWorker = false,
   inspect = false,
@@ -233,8 +238,9 @@ export function fixtureEnv({
           AI_ANALYST_VERIFIER_ENABLED: 'true',
           ...(verifierRuntime
             ? {
-                AI_ANALYST_VERIFIER_LAUNCHER: 'bubblewrap',
+                AI_ANALYST_VERIFIER_LAUNCHER: verifierCgroup ? 'landlock' : 'bubblewrap',
                 AI_ANALYST_VERIFIER_RUNTIME: verifierRuntime,
+                ...(verifierCgroup ? { AI_ANALYST_VERIFIER_CGROUP: verifierCgroup } : {}),
               }
             : {
                 AI_ANALYST_VERIFIER_LAUNCHER: 'docker',
@@ -253,7 +259,13 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const built = process.env.ANALYST_FIXTURE_BUILT === '1';
   const visualQueue = process.env.ANALYST_FIXTURE_VISUAL_QUEUE === '1';
   const inspect = process.env.ANALYST_FIXTURE_VISUAL_INSPECTION === '1';
-  const dockerFree = process.env.ANALYST_FIXTURE_BUBBLEWRAP_RUNTIME !== undefined;
+  const bubblewrapRuntime = process.env.ANALYST_FIXTURE_BUBBLEWRAP_RUNTIME;
+  const landlockRuntime = process.env.ANALYST_FIXTURE_LANDLOCK_RUNTIME;
+  const landlockCgroup = process.env.ANALYST_FIXTURE_LANDLOCK_CGROUP;
+  const landlock = landlockRuntime !== undefined;
+  if ((landlock && bubblewrapRuntime !== undefined) || (!landlock && landlockCgroup !== undefined))
+    throw new Error('Select exactly one Docker-free verifier backend');
+  const dockerFree = landlock || bubblewrapRuntime !== undefined;
   if (dockerFree && (!visualQueue || !inspect))
     throw new Error('The Docker-free fixture requires the built visual queue and inspection');
   if (inspect && !visualQueue) throw new Error('The inspection fixture requires the visual queue');
@@ -262,9 +274,12 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const piRoot = process.env.AI_PI_ROOT;
   if (!piRoot && !flagsOff)
     throw new Error('AI_PI_ROOT (pinned Pi install) required for the offline turn');
-  const verifierRuntime = dockerFree
-    ? validateBubblewrapRuntime(process.env.ANALYST_FIXTURE_BUBBLEWRAP_RUNTIME)
-    : undefined;
+  const verifierRuntime = landlock
+    ? validateLandlockRuntime(landlockRuntime)
+    : dockerFree
+      ? validateBubblewrapRuntime(bubblewrapRuntime)
+      : undefined;
+  const verifierCgroup = landlock ? validateLandlockCgroup(landlockCgroup) : undefined;
   const schemaOnly = process.env.ANALYST_FIXTURE_SCHEMA_ONLY === '1';
   const verifier =
     !!verifierRuntime ||
@@ -329,6 +344,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         verifier,
         verifierImage,
         verifierRuntime,
+        verifierCgroup,
         built,
         databaseUrl,
         visualQueue,
@@ -414,6 +430,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
             databaseUrl,
             restartWithWorker,
             dockerFree,
+            backend: landlock ? 'Landlock' : 'Bubblewrap',
             inspect,
           });
           // Database fault injection below needs exclusive ownership of claims in this namespace.
