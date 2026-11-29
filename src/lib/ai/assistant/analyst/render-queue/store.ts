@@ -5,11 +5,12 @@ import { Prisma, PrismaClient } from '@/generated/prisma/client';
 import { prismaSessionConfig } from '@/lib/prisma-session';
 import type { TaskScope } from '../task';
 import type { RestrictedReceipt } from '../deps';
-import { analysisRevisionsSchema, expectedWidgetsSchema, type RenderTarget } from './authority';
+import { analysisRevisionsSchema, expectedWidgetsSchema, type RenderTarget } from './target';
 import type { VisualJobStatus } from '../../protocol';
 
 const MAX_JOBS = 64;
 const MAX_USER_JOBS = 8;
+const RENDER_LEASE_SECONDS = 150;
 const LOCK = 1201484133;
 const dbKey = Symbol.for('umami.analystRenderQueue.db');
 const shared = globalThis as typeof globalThis & { [dbKey]?: PrismaClient };
@@ -47,7 +48,7 @@ function databaseConfig() {
 
 export function queueTransaction<T>(
   work: (tx: Prisma.TransactionClient) => Promise<T>,
-  isolationLevel?: Prisma.TransactionIsolationLevel,
+  isolationLevel: Prisma.TransactionIsolationLevel = Prisma.TransactionIsolationLevel.ReadCommitted,
 ) {
   return db().$transaction(
     async tx => {
@@ -78,7 +79,6 @@ type Row = RenderTargetRow & {
   id: string;
   status: VisualJobStatus;
   expired: boolean;
-  lease_until: Date;
 };
 
 export function readRenderTarget(row: RenderTargetRow): TaskScope & RenderTarget {
@@ -101,13 +101,23 @@ async function sweep(tx: Prisma.TransactionClient) {
            lease_token = NULL, lease_until = NULL
      WHERE (status = 'screenshot-ready' AND (
               artifact_until <= clock_timestamp() OR (inspection_attempts > 0 AND deadline_at <= clock_timestamp())))
-        OR (status = 'queued' AND deadline_at <= clock_timestamp())
-        OR (status = 'rendering' AND lease_until <= clock_timestamp() AND deadline_at <= clock_timestamp())`;
+        OR (status = 'queued' AND deadline_at <= clock_timestamp())`;
   await tx.$executeRaw`
     UPDATE analyst_render_job
-       SET status = CASE WHEN attempts >= 2 THEN 'failed' ELSE 'queued' END,
+       SET status = CASE
+           WHEN deadline_at <= clock_timestamp() THEN 'stale'
+           WHEN attempts >= 2 THEN 'failed'
+           ELSE 'queued' END,
            lease_token = NULL, lease_until = NULL
-     WHERE status = 'rendering' AND lease_until <= clock_timestamp()`;
+     WHERE status = 'rendering' AND lease_until <= transaction_timestamp()
+       AND NOT EXISTS (SELECT 1 FROM analyst_render_slot slot WHERE slot.job_id = analyst_render_job.id
+         AND slot.lease_token = analyst_render_job.lease_token AND slot.lease_until > transaction_timestamp())`;
+  // Use the same cutoff for recovery and slot expiry, even if a lease expires mid-sweep.
+  await tx.$executeRaw`DELETE FROM analyst_render_slot WHERE lease_until <= transaction_timestamp()`;
+  await sweepInspection(tx);
+}
+
+async function sweepInspection(tx: Prisma.TransactionClient) {
   await tx.$executeRaw`
     UPDATE analyst_render_job SET inspection_token = NULL, inspection_until = NULL
     WHERE status = 'stale' AND inspection_until <= clock_timestamp()`;
@@ -125,7 +135,18 @@ async function maintain(tx: Prisma.TransactionClient) {
 }
 
 export function maintainInspectionQueue() {
-  return transaction(maintain);
+  // An inspector-only replica can purge expired evidence, but never runs render admission or
+  // recovery. In particular it cannot release a detached slot while a renderer cleans up.
+  return transaction(async tx => {
+    await tx.$executeRaw`
+      DELETE FROM analyst_render_job WHERE retain_until <= clock_timestamp()
+        AND status IN ('screenshot-ready', 'inspected', 'inspection-failed', 'stale', 'failed')`;
+    await tx.$executeRaw`
+      UPDATE analyst_render_job SET status = 'stale', receipt = NULL, pixels = NULL, artifact_until = NULL
+      WHERE status = 'screenshot-ready'
+        AND (artifact_until <= clock_timestamp() OR deadline_at <= clock_timestamp())`;
+    await sweepInspection(tx);
+  });
 }
 
 export function enqueueRender(scope: TaskScope, render: RenderTarget, signal: AbortSignal) {
@@ -163,37 +184,52 @@ export type RenderLease = NonNullable<Awaited<ReturnType<typeof claimRender>>>;
 export function claimRender() {
   return transaction(async tx => {
     await maintain(tx);
+    // A single operator-owned value for every replica; lock against a concurrent limit update.
+    const [config] = await tx.$queryRaw<{ max_active: number }[]>`
+      SELECT max_active FROM analyst_render_config WHERE id = 1 FOR SHARE`;
+    if (!config) throw new Error('Missing Analyst render concurrency configuration');
     const token = randomUUID();
-    // Ticket 01 admits one job at a time, before query preparation. Ticket 03 will replace this
-    // fixed serialized admission with deployment-configurable render slots.
     const [row] = await tx.$queryRaw<Row[]>`
       UPDATE analyst_render_job job
       SET status = 'rendering', attempts = attempts + 1, lease_token = ${token}::uuid,
-          lease_until = clock_timestamp() + interval '120 seconds'
+          lease_until = clock_timestamp() + ${RENDER_LEASE_SECONDS}::int * interval '1 second'
       WHERE job.id = (
-        SELECT id FROM analyst_render_job
-        WHERE status = 'queued' AND deadline_at > clock_timestamp() AND attempts < 2
-          AND NOT EXISTS (SELECT 1 FROM analyst_render_job WHERE status = 'rendering')
-        ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED)
-      RETURNING id, user_id, chat_id, task_id, board_id, board_revision, analysis_revisions,
-        expected_widgets, lease_until`;
-    return row
-      ? { id: row.id, token, leaseUntil: row.lease_until, ...readRenderTarget(row) }
-      : null;
+        SELECT candidate.id FROM analyst_render_job candidate
+        WHERE candidate.status = 'queued' AND candidate.deadline_at > clock_timestamp()
+          AND candidate.attempts < 2
+          AND (SELECT count(*) FROM analyst_render_slot) < ${config.max_active}
+          AND NOT EXISTS (SELECT 1 FROM analyst_render_slot active WHERE active.user_id = candidate.user_id)
+        ORDER BY candidate.created_at, candidate.id LIMIT 1 FOR UPDATE SKIP LOCKED)
+      RETURNING id, user_id, chat_id, task_id, board_id, board_revision, analysis_revisions, expected_widgets`;
+    if (!row) return null;
+    // Copy the exact DB expiry inside this same transaction. No FK: losing chat/job authority
+    // cannot release a live slot; only confirmed cleanup or lease recovery can do that.
+    await tx.$executeRaw(Prisma.sql`
+      INSERT INTO analyst_render_slot (job_id, user_id, lease_token, lease_until)
+      SELECT id, user_id, lease_token, lease_until FROM analyst_render_job WHERE id = ${row.id}::uuid`);
+    return { id: row.id, token, ...readRenderTarget(row) };
   });
 }
 
 const fenced = (job: RenderLease) => Prisma.sql`
   id = ${job.id}::uuid AND status = 'rendering' AND lease_token = ${job.token}::uuid
-  AND lease_until > clock_timestamp()`;
+  AND lease_until > clock_timestamp()
+  AND EXISTS (SELECT 1 FROM analyst_render_slot slot WHERE slot.job_id = analyst_render_job.id
+    AND slot.lease_token = ${job.token}::uuid AND slot.lease_until > clock_timestamp())`;
 
-export function ownsLease(job: RenderLease) {
+// Use the database clock for the worker's remaining lease budget, not a replica's wall clock.
+export function remainingRenderLeaseMs(job: RenderLease) {
   return transaction(async tx => {
-    const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM analyst_render_job
-      WHERE ${fenced(job)} AND deadline_at > clock_timestamp()
+    const [row] = await tx.$queryRaw<{ remaining: number }[]>`
+      SELECT floor(extract(epoch FROM (lease_until - clock_timestamp())) * 1000)::int AS remaining
+      FROM analyst_render_job WHERE ${fenced(job)} AND deadline_at > clock_timestamp()
         AND user_id = ${job.userId}::uuid AND chat_id = ${job.chatId}::uuid AND task_id = ${job.taskId}::uuid`;
-    return rows.length === 1;
+    return Math.max(0, row?.remaining ?? 0);
   });
+}
+
+export async function ownsLease(job: RenderLease) {
+  return (await remainingRenderLeaseMs(job)) > 0;
 }
 
 export interface RenderEvidence {
@@ -235,11 +271,11 @@ export function finishRender(
     // wall-clock fence and the persisted task/revision checks in the publish statement.
     const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM analyst_render_job
       WHERE ${fenced(job)} FOR UPDATE`;
-    if (!rows.length) return 0;
-    if (result.status === 'screenshot-ready') {
+    let published = 0;
+    if (rows.length && result.status === 'screenshot-ready') {
       const { evidence, pixels } = result;
       unpackEvidence(evidence, pixels);
-      const published =
+      published =
         await tx.$executeRaw(Prisma.sql`UPDATE analyst_render_job SET status = 'screenshot-ready',
         receipt = ${JSON.stringify(evidence)}::jsonb, pixels = ${pixels},
         artifact_until = clock_timestamp() + interval '15 minutes', lease_token = NULL, lease_until = NULL
@@ -253,11 +289,18 @@ export function finishRender(
         AND NOT EXISTS (SELECT 1 FROM jsonb_each_text(${JSON.stringify(job.analysisRevisions)}::jsonb) expected
           LEFT JOIN saved_analysis analysis ON analysis.analysis_id = expected.key::uuid
           WHERE analysis.revision IS DISTINCT FROM expected.value::integer)`);
-      if (published) return published;
     }
-    const status = result.status === 'screenshot-ready' ? 'stale' : result.status;
-    return tx.$executeRaw(Prisma.sql`UPDATE analyst_render_job SET status = ${status}, lease_token = NULL, lease_until = NULL
-      WHERE ${fenced(job)}`);
+    if (rows.length && !published) {
+      const status = result.status === 'screenshot-ready' ? 'stale' : result.status;
+      published = await tx.$executeRaw(Prisma.sql`
+        UPDATE analyst_render_job SET status = ${status}, lease_token = NULL, lease_until = NULL
+        WHERE ${fenced(job)}`);
+    }
+    // Settlement is called only after cleanup. It releases a detached slot even if the job
+    // disappeared, but an old token cannot release capacity now owned by a recovered attempt.
+    await tx.$executeRaw(Prisma.sql`
+      DELETE FROM analyst_render_slot WHERE job_id = ${job.id}::uuid AND lease_token = ${job.token}::uuid`);
+    return published;
   });
 }
 
