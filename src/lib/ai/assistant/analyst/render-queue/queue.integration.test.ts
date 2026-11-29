@@ -5,7 +5,7 @@ import { EventEmitter, once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { crc32, deflateSync } from 'node:zlib';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import { fixtureSchema } from '@/lib/ai/fixture-database.mjs';
 
 const enabled = process.env.ANALYST_QUEUE_DB_TEST === '1';
@@ -19,6 +19,7 @@ const userId = randomUUID();
 const other = randomUUID();
 const third = randomUUID();
 const targets = new Map<string, import('./target').RenderTarget>();
+const testChats = new Map<string, string | null>();
 let analysisId: string;
 let site: string;
 
@@ -124,6 +125,18 @@ async function createBoard(userId: string) {
   return { analysisId, site };
 }
 
+afterEach(async () => {
+  if (!testChats.size) return;
+  // Workers have stopped. Delete only this case's chats (which cascade to retained jobs)
+  // and any detached slots left by a failed assertion. Never touch the browser fixture's rows.
+  const jobIds = [...testChats.values()].filter((id): id is string => id !== null);
+  await prisma.client.$transaction([
+    prisma.client.aiChat.deleteMany({ where: { id: { in: [...testChats.keys()] } } }),
+    prisma.client.analystRenderSlot.deleteMany({ where: { jobId: { in: jobIds } } }),
+  ]);
+  testChats.clear();
+});
+
 afterAll(async () => {
   if (prisma) await prisma.client.$disconnect();
   // Namespace is exclusively owned and dropped by the fixture launcher, not this test.
@@ -131,6 +144,7 @@ afterAll(async () => {
 
 async function submit(principal = userId) {
   const chat = await createChat(principal, 'Queue integration');
+  testChats.set(chat.id, null);
   const task = await ensureTask(principal, chat.id, 'Render');
   const signal = new AbortController().signal;
   const target = targets.get(principal);
@@ -140,6 +154,7 @@ async function submit(principal = userId) {
     target!,
     signal,
   );
+  testChats.set(chat.id, id);
   expect(id).not.toBeNull();
   return { id: id!, chatId: chat.id, signal };
 }
