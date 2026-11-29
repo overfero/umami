@@ -19,7 +19,6 @@ import {
   block,
   consume,
   getTask,
-  ISSUES,
   pause,
   remainingMs,
   resume,
@@ -32,6 +31,7 @@ import {
   type TaskScope,
   type TaskState,
 } from './task';
+import { observationsSchema } from './render-queue/inspection-contract';
 import { sanitize } from './sanitize';
 import { TaskFenceError } from '@/queries/prisma/analysis';
 import { isAnalystRenderQueueEnabled } from '@/lib/analyst/flags';
@@ -204,19 +204,7 @@ const schemas: Record<AnalystToolName, z.ZodType> = {
   analyst_record_inspection: z
     .object({
       receiptId: z.uuid(),
-      observations: z
-        .array(
-          z
-            .object({
-              widgetId: z.string().min(1).max(64),
-              hash: z.string().regex(/^[0-9a-f]{64}$/),
-              issue: z.enum(ISSUES),
-              note: z.string().max(500),
-            })
-            .strict(),
-        )
-        .min(1)
-        .max(72),
+      observations: observationsSchema,
     })
     .strict(),
   analyst_request_change: bundleArgs.extend({

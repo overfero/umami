@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import prisma from '@/lib/prisma';
+import { observationSchema } from './render-queue/inspection-contract';
 
 /** Initial hard ceilings (spec §3.1). Consumption is persisted so retries/resumes never reset it. */
 export const TASK_LIMITS = {
@@ -78,18 +79,6 @@ const versionsSchema = z
   )
   .max(60);
 const WIDGET_STATES = ['loading', 'rendered', 'empty', 'error', 'denied', 'unsupported'] as const;
-export const ISSUES = [
-  'none',
-  'label',
-  'chart_type',
-  'axes',
-  'date_timezone',
-  'units',
-  'missing',
-  'error',
-  'clipping',
-  'narrow_layout',
-] as const;
 export const receiptSchema = z
   .object({
     id: z.uuid(),
@@ -113,11 +102,7 @@ export const receiptSchema = z
           .strict(),
       )
       .max(6),
-    inspections: z
-      .array(
-        z.object({ widgetId: text(64), hash, issue: z.enum(ISSUES), note: text(500) }).strict(),
-      )
-      .max(72),
+    inspections: z.array(observationSchema.extend({ widgetId: text(64) })).max(72),
   })
   .strict();
 const receiptsSchema = z.array(receiptSchema).max(10);

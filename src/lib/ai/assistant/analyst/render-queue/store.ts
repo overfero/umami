@@ -45,7 +45,10 @@ function databaseConfig() {
   }
 }
 
-function transaction<T>(work: (tx: Prisma.TransactionClient) => Promise<T>) {
+export function queueTransaction<T>(
+  work: (tx: Prisma.TransactionClient) => Promise<T>,
+  isolationLevel?: Prisma.TransactionIsolationLevel,
+) {
   return db().$transaction(
     async tx => {
       // Bind the schema as data, quote it in PostgreSQL, and scope it to this transaction.
@@ -55,12 +58,13 @@ function transaction<T>(work: (tx: Prisma.TransactionClient) => Promise<T>) {
       );
       return work(tx);
     },
-    { maxWait: 2000, timeout: 6500 },
+    { maxWait: 2000, timeout: 6500, isolationLevel },
   );
 }
 
-type Row = {
-  id: string;
+const transaction = queueTransaction;
+
+export type RenderTargetRow = {
   user_id: string;
   chat_id: string;
   task_id: string;
@@ -68,12 +72,16 @@ type Row = {
   board_revision: number;
   analysis_revisions: unknown;
   expected_widgets: unknown;
+};
+
+type Row = RenderTargetRow & {
+  id: string;
   status: VisualJobStatus;
   expired: boolean;
   lease_until: Date;
 };
 
-function target(row: Row): TaskScope & RenderTarget {
+export function readRenderTarget(row: RenderTargetRow): TaskScope & RenderTarget {
   return {
     userId: row.user_id,
     chatId: row.chat_id,
@@ -91,7 +99,8 @@ async function sweep(tx: Prisma.TransactionClient) {
     UPDATE analyst_render_job
        SET status = 'stale', receipt = NULL, pixels = NULL, artifact_until = NULL,
            lease_token = NULL, lease_until = NULL
-     WHERE (status = 'screenshot-ready' AND artifact_until <= clock_timestamp())
+     WHERE (status = 'screenshot-ready' AND (
+              artifact_until <= clock_timestamp() OR (inspection_attempts > 0 AND deadline_at <= clock_timestamp())))
         OR (status = 'queued' AND deadline_at <= clock_timestamp())
         OR (status = 'rendering' AND lease_until <= clock_timestamp() AND deadline_at <= clock_timestamp())`;
   await tx.$executeRaw`
@@ -99,12 +108,24 @@ async function sweep(tx: Prisma.TransactionClient) {
        SET status = CASE WHEN attempts >= 2 THEN 'failed' ELSE 'queued' END,
            lease_token = NULL, lease_until = NULL
      WHERE status = 'rendering' AND lease_until <= clock_timestamp()`;
+  await tx.$executeRaw`
+    UPDATE analyst_render_job SET inspection_token = NULL, inspection_until = NULL
+    WHERE status = 'stale' AND inspection_until <= clock_timestamp()`;
+  await tx.$executeRaw`
+    UPDATE analyst_render_job SET status = 'inspection-failed', receipt = NULL, pixels = NULL,
+      artifact_until = NULL, inspection_token = NULL, inspection_until = NULL
+    WHERE status = 'screenshot-ready' AND inspection_attempts >= 3
+      AND inspection_until <= clock_timestamp()`;
 }
 
 async function maintain(tx: Prisma.TransactionClient) {
   // Serialize short admission/maintenance transactions; never hold this lock during rendering.
   await tx.$queryRaw(Prisma.sql`SELECT 1 AS locked FROM pg_advisory_xact_lock(${LOCK}::bigint)`);
   await sweep(tx);
+}
+
+export function maintainInspectionQueue() {
+  return transaction(maintain);
 }
 
 export function enqueueRender(scope: TaskScope, render: RenderTarget, signal: AbortSignal) {
@@ -156,7 +177,9 @@ export function claimRender() {
         ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED)
       RETURNING id, user_id, chat_id, task_id, board_id, board_revision, analysis_revisions,
         expected_widgets, lease_until`;
-    return row ? { id: row.id, token, leaseUntil: row.lease_until, ...target(row) } : null;
+    return row
+      ? { id: row.id, token, leaseUntil: row.lease_until, ...readRenderTarget(row) }
+      : null;
   });
 }
 
@@ -248,14 +271,17 @@ export function listChatRenders(userId: string, chatId: string, enabled: boolean
     if (!enabled) return [];
     const rows = await tx.$queryRaw<Row[]>`
       SELECT id, user_id, chat_id, task_id, board_id, board_revision, analysis_revisions, expected_widgets,
-        status, CASE
-          WHEN status = 'screenshot-ready' THEN artifact_until <= clock_timestamp()
+        CASE WHEN status = 'screenshot-ready' AND inspection_until > clock_timestamp()
+          THEN 'inspecting' ELSE status END AS status,
+        CASE
+          WHEN status = 'screenshot-ready' THEN artifact_until <= clock_timestamp() OR
+            (inspection_token IS NOT NULL AND deadline_at <= clock_timestamp())
           WHEN status IN ('queued', 'rendering') THEN deadline_at <= clock_timestamp()
           ELSE false END AS expired
       FROM analyst_render_job WHERE chat_id = ${chatId}::uuid AND user_id = ${userId}::uuid
         AND retain_until > clock_timestamp() ORDER BY created_at, id LIMIT ${MAX_USER_JOBS}`;
     return rows.map(row => ({
-      ...target(row),
+      ...readRenderTarget(row),
       id: row.id,
       status: row.status,
       expired: row.expired,
@@ -263,7 +289,7 @@ export function listChatRenders(userId: string, chatId: string, enabled: boolean
   });
 }
 
-export function clearReadyRender({
+export function invalidateRenderEvidence({
   id,
   userId,
   chatId,
@@ -274,9 +300,12 @@ export function clearReadyRender({
 }) {
   return transaction(tx =>
     tx.$executeRaw(Prisma.sql`
-    UPDATE analyst_render_job SET status = 'stale', receipt = NULL, pixels = NULL, artifact_until = NULL
+    -- An invalidation stops publication immediately but cannot cancel a provider remotely.
+    -- Keep any live inspection lease until the worker returns or the lease expires.
+    UPDATE analyst_render_job SET status = 'stale', receipt = NULL, pixels = NULL,
+      artifact_until = NULL, inspection_result = NULL
     WHERE id = ${id}::uuid AND user_id = ${userId}::uuid AND chat_id = ${chatId}::uuid
-      AND status = 'screenshot-ready'`),
+      AND status IN ('screenshot-ready', 'inspected', 'inspection-failed')`),
   );
 }
 
@@ -284,6 +313,19 @@ const ready = (userId: string, chatId: string, id: string) => Prisma.sql`
   id = ${id}::uuid AND user_id = ${userId}::uuid AND chat_id = ${chatId}::uuid
   AND status = 'screenshot-ready' AND artifact_until > clock_timestamp()
   AND retain_until > clock_timestamp()`;
+
+export function currentEvidenceStatus(userId: string, chatId: string, id: string) {
+  return transaction(async tx => {
+    const [row] = await tx.$queryRaw<{ status: VisualJobStatus }[]>(Prisma.sql`
+      SELECT CASE WHEN status = 'screenshot-ready' AND inspection_until > clock_timestamp()
+        THEN 'inspecting' ELSE status END AS status
+      FROM analyst_render_job WHERE id = ${id}::uuid AND user_id = ${userId}::uuid
+        AND chat_id = ${chatId}::uuid AND retain_until > clock_timestamp()
+        AND (status <> 'screenshot-ready' OR (artifact_until > clock_timestamp()
+          AND (inspection_token IS NULL OR deadline_at > clock_timestamp())))`);
+    return row?.status ?? 'stale';
+  });
+}
 
 export function isReadyRender(userId: string, chatId: string, id: string) {
   return transaction(async tx => {
@@ -299,6 +341,6 @@ export function readyRender(userId: string, chatId: string, id: string) {
     const [row] = await tx.$queryRaw<(Row & { receipt: unknown; pixels: Uint8Array })[]>`
       SELECT id, user_id, chat_id, task_id, board_id, board_revision, analysis_revisions, expected_widgets,
         receipt, pixels FROM analyst_render_job WHERE ${ready(userId, chatId, id)}`;
-    return row ? { ...target(row), evidence: row.receipt, pixels: row.pixels } : null;
+    return row ? { ...readRenderTarget(row), evidence: row.receipt, pixels: row.pixels } : null;
   });
 }

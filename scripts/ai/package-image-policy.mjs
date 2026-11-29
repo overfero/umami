@@ -11,6 +11,12 @@ export const policySources = [
   'src/lib/ai/assistant/runtime.ts',
   'src/lib/ai/assistant/handlers.ts',
   'src/lib/ai/assistant/analyst/tools.ts',
+  'src/lib/ai/assistant/analyst/render-queue/authority.ts',
+  'src/lib/ai/assistant/analyst/render-queue/inspection-contract.ts',
+  'src/lib/ai/assistant/analyst/render-queue/inspection-provider.ts',
+  'src/lib/ai/assistant/analyst/render-queue/inspection-store.ts',
+  'src/lib/ai/assistant/analyst/render-queue/inspection-worker.ts',
+  'src/lib/ai/assistant/analyst/render-queue/store.ts',
   'scripts/ai/assistant-tools.mjs',
 ];
 export function packageImagePolicy(root, buildId, source) {

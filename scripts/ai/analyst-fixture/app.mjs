@@ -141,6 +141,9 @@ export function writeReceipt(dir, nonce, buildId, databaseUrl = FIXTURE_DATABASE
       providerSha256: sha256(
         readFileSync(join(dir, 'scripts/ai/analyst-fixture/offline-provider.mjs')),
       ),
+      visionSha256: sha256(
+        readFileSync(join(dir, 'src/lib/ai/assistant/analyst/render-queue/offline-vision.mjs')),
+      ),
       issuedAt: Date.now(),
       databaseUrl,
       schema: fixtureSchema(databaseUrl),
@@ -150,10 +153,18 @@ export function writeReceipt(dir, nonce, buildId, databaseUrl = FIXTURE_DATABASE
   );
 }
 
+function readFixtureReceipt(dir) {
+  try {
+    return JSON.parse(readFileSync(join(dir, '.analyst-fixture-receipt.json'), 'utf8'));
+  } catch {
+    throw new Error('Missing or invalid fixture ownership receipt');
+  }
+}
+
 /** Removes only the invocation's real, receipt-bound temp root; callers first clean its DB. */
 export function cleanupFixtureProject(dir, nonce, databaseUrl) {
   const root = realpathSync(dir);
-  const receipt = JSON.parse(readFileSync(join(root, '.analyst-fixture-receipt.json'), 'utf8'));
+  const receipt = readFixtureReceipt(root);
   if (
     root !== dir ||
     dirname(root) !== systemTemp() ||
@@ -186,6 +197,7 @@ export function fixtureEnv({
   verifierImage = undefined,
   visualQueue = false,
   renderWorker = false,
+  inspect = false,
 }) {
   return {
     PATH: process.env.PATH,
@@ -199,6 +211,9 @@ export function fixtureEnv({
     ...(visualQueue && !flagsOff ? { AI_ANALYST_RENDER_QUEUE_ENABLED: 'true' } : {}),
     ...(visualQueue && renderWorker && !flagsOff
       ? { AI_ANALYST_RENDER_WORKER_ENABLED: 'true' }
+      : {}),
+    ...(visualQueue && renderWorker && inspect && !flagsOff
+      ? { AI_ANALYST_INSPECTION_WORKER_ENABLED: 'true' }
       : {}),
     DATABASE_URL: databaseUrl,
     PGOPTIONS: `-c search_path=${fixtureSchema(databaseUrl)}`,
@@ -228,6 +243,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const flagsOff = process.env.ANALYST_FIXTURE_FLAGS === 'off';
   const built = process.env.ANALYST_FIXTURE_BUILT === '1';
   const visualQueue = process.env.ANALYST_FIXTURE_VISUAL_QUEUE === '1';
+  const inspect = process.env.ANALYST_FIXTURE_VISUAL_INSPECTION === '1';
+  if (inspect && !visualQueue) throw new Error('The inspection fixture requires the visual queue');
   if (visualQueue && (!built || flagsOff || offPort))
     throw new Error('The visual queue test requires one built flags-on fixture');
   const piRoot = process.env.AI_PI_ROOT;
@@ -263,7 +280,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     ports: [port, offPort],
     provision: () => ({ databaseUrl: provisionFixtureDatabase(dir, nonce.slice(0, 24)) }),
     cleanup: ({ databaseUrl }) => {
-      const receipt = JSON.parse(readFileSync(join(dir, '.analyst-fixture-receipt.json'), 'utf8'));
+      const receipt = readFixtureReceipt(dir);
       if (
         receipt.root !== realpathSync(dir) ||
         receipt.databaseUrl !== databaseUrl ||
@@ -294,6 +311,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         built,
         databaseUrl,
         visualQueue,
+        inspect,
       };
       const next = join(dir, 'node_modules/.bin/next');
       const children = [];
@@ -370,7 +388,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         if (!children.length) throw new Error('Missing fixture child');
         if (visualQueue) {
           const { testVisualQueue } = await import('./visual-queue.mjs');
-          await testVisualQueue({ port, databaseUrl, restartWithWorker });
+          await testVisualQueue({ port, databaseUrl, restartWithWorker, inspect });
           // Database fault injection below needs exclusive ownership of claims in this namespace.
           await Promise.all(children.map(stopChild));
           const integration = spawnSync(

@@ -1,7 +1,8 @@
 // @vitest-environment node
 import { createHash, randomUUID } from 'node:crypto';
 import { crc32, deflateSync } from 'node:zlib';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, beforeAll, expect, test } from 'vitest';
+import type { VisionProvider } from './inspection-provider';
 import { fixtureSchema } from '@/lib/ai/fixture-database.mjs';
 
 const enabled = process.env.ANALYST_QUEUE_DB_TEST === '1';
@@ -152,6 +153,7 @@ function syntheticEvidence(job: NonNullable<Awaited<ReturnType<typeof queue.clai
     { width: 390, height: 844 },
   ];
   const images = viewports.map(({ width, height }) => png(width, height));
+  const executionId = randomUUID();
   const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
   const evidence: import('./store').RenderEvidence = {
     lengths: images.map(bytes => bytes.length),
@@ -166,14 +168,14 @@ function syntheticEvidence(job: NonNullable<Awaited<ReturnType<typeof queue.clai
         viewport,
         offset: 0,
         hash: hash(images[index]),
-        widgets: [{ id: 'w1', state: 'rendered', definitionHash, executionId: randomUUID() }],
+        widgets: [{ id: 'w1', state: 'rendered', definitionHash, executionId }],
       })),
     },
   };
   return { status: 'screenshot-ready' as const, evidence, pixels: Buffer.concat(images) };
 }
 
-it.skipIf(!enabled)(
+test.skipIf(!enabled)(
   'claims exclusively, recovers expired attempts, and rejects both late owners',
   async () => {
     const { id, chatId, signal } = await submit();
@@ -204,7 +206,7 @@ it.skipIf(!enabled)(
   },
 );
 
-it.skipIf(!enabled)(
+test.skipIf(!enabled)(
   'the claimed render becomes stale before launch when source access is revoked',
   async () => {
     const { id, chatId, signal } = await submit();
@@ -227,7 +229,7 @@ it.skipIf(!enabled)(
   },
 );
 
-it.skipIf(!enabled)(
+test.skipIf(!enabled)(
   'only the owning chat can read validated PNGs, and a changed analysis cannot inherit readiness',
   async () => {
     const { id, chatId, signal } = await submit();
@@ -252,4 +254,127 @@ it.skipIf(!enabled)(
     expect(await service.readScreenshotReady(userId, chatId, id, signal)).toBeNull();
     expect(await service.chatVisualJobs(userId, chatId, signal)).toEqual([{ id, status: 'stale' }]);
   },
+);
+
+async function screenshotReady() {
+  const submitted = await submit();
+  const render = await queue.claimRender();
+  expect(render?.id).toBe(submitted.id);
+  expect(await queue.finishRender(render!, syntheticEvidence(render!))).toBe(1);
+  return submitted;
+}
+
+const syntheticReply: VisionProvider['inspect'] = async panels => ({
+  observations: panels.map(({ view }) => ({
+    widgetId: 'w1',
+    hash: view.hash,
+    issue: 'none',
+    note: 'synthetic output',
+  })),
+});
+
+async function messages(chatId: string, jobId: string) {
+  const { store } = await import('../../store');
+  const chat = await store.get(userId, chatId);
+  return chat?.messages.filter(message => message.id === jobId);
+}
+
+test.skipIf(!enabled)(
+  'inspection is independently serialized, and expiry after dispatch cannot resend or duplicate the originating chat result',
+  async () => {
+    const { id, chatId, signal } = await screenshotReady();
+    const inspection = await import('./inspection-store');
+    const { runQueuedInspection } = await import('./inspection-worker');
+    const claims = (
+      await Promise.all([inspection.claimInspection(), inspection.claimInspection()])
+    ).filter(Boolean);
+    expect(claims).toHaveLength(1);
+    const first = claims[0]!;
+    expect(first.id).toBe(id);
+    const another = await submit();
+    const render = await queue.claimRender();
+    expect(render?.id).toBe(another.id);
+    expect(await service.chatVisualJobs(userId, chatId, signal)).toEqual([
+      { id, status: 'inspecting' },
+    ]);
+    expect(await queue.finishRender(render!, syntheticEvidence(render!))).toBe(1);
+    expect(await inspection.claimInspection()).toBeNull();
+    let disclosures = 0;
+    const provider = async (): Promise<VisionProvider> => ({
+      allowed: async () => true,
+      async inspect(panels, abort) {
+        disclosures++;
+        const { Prisma } = await import('@/generated/prisma/client');
+        // Simulate losing the lease after the provider has received input, then returning late.
+        await prisma.client.$executeRaw(Prisma.sql`UPDATE analyst_render_job
+        SET inspection_until = clock_timestamp() - interval '1 second' WHERE id = ${id}::uuid`);
+        return syntheticReply(panels, abort);
+      },
+    });
+    await runQueuedInspection(first, signal, provider);
+    expect(await messages(chatId, id)).toHaveLength(0);
+    const recovered = await inspection.claimInspection();
+    expect(recovered?.id).toBe(id);
+    await runQueuedInspection(recovered!, signal, provider);
+    await runQueuedInspection(first, signal, provider);
+    expect(disclosures).toBe(1);
+    expect(await messages(chatId, id)).toHaveLength(1);
+    expect(await service.chatVisualJobs(userId, chatId, signal)).toEqual([
+      { id, status: 'inspection-failed' },
+    ]);
+    expect(await messages(another.chatId, id)).toHaveLength(0);
+    const next = await inspection.claimInspection();
+    expect(next?.id).toBe(another.id);
+    await runQueuedInspection(next!, signal, async () => ({
+      allowed: async () => true,
+      inspect: syntheticReply,
+    }));
+    expect(await messages(another.chatId, another.id)).toHaveLength(1);
+    expect(await service.chatVisualJobs(userId, another.chatId, signal)).toEqual([
+      { id: another.id, status: 'inspected' },
+    ]);
+  },
+  20_000,
+);
+
+test
+  .skipIf(!enabled)
+  .each(['before disclosure', 'while provider is running', 'analysis revision changes'])(
+  'a stale target (%s) cannot yield an inspection result',
+  async when => {
+    const { id, chatId, signal } = await screenshotReady();
+    const { claimInspection } = await import('./inspection-store');
+    const { runQueuedInspection } = await import('./inspection-worker');
+    const job = await claimInspection();
+    expect(job?.id).toBe(id);
+    const revoke = () =>
+      prisma.client.website.update({ where: { id: site }, data: { userId: other } });
+    let disclosures = 0;
+    try {
+      await runQueuedInspection(job!, signal, async () => ({
+        async allowed() {
+          if (when === 'before disclosure') await revoke();
+          return true;
+        },
+        async inspect(panels, abort) {
+          disclosures++;
+          if (when === 'analysis revision changes') {
+            await prisma.client.savedAnalysis.update({
+              where: { id: analysisId },
+              data: { revision: { increment: 1 } },
+            });
+          } else await revoke();
+          return syntheticReply(panels, abort);
+        },
+      }));
+      expect(await messages(chatId, id)).toHaveLength(0);
+      expect(disclosures).toBe(when === 'before disclosure' ? 0 : 1);
+      expect(await service.chatVisualJobs(userId, chatId, signal)).toEqual([
+        { id, status: 'stale' },
+      ]);
+    } finally {
+      await prisma.client.website.update({ where: { id: site }, data: { userId } });
+    }
+  },
+  20_000,
 );

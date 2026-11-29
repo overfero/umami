@@ -360,7 +360,7 @@ export interface paths {
       path?: never;
       cookie?: never;
     };
-    /** Poll render status for an owned assistant chat (no screenshots or receipts) */
+    /** Poll visual check status for an owned assistant chat (no screenshots or receipts) */
     get: operations['getAiAssistantChatVisualJobs'];
     put?: never;
     post?: never;
@@ -5763,7 +5763,15 @@ export interface operations {
              */
             id: string;
             /** @enum {string} */
-            status: 'queued' | 'rendering' | 'screenshot-ready' | 'stale' | 'failed';
+            status:
+              | 'queued'
+              | 'rendering'
+              | 'screenshot-ready'
+              | 'inspecting'
+              | 'inspected'
+              | 'inspection-failed'
+              | 'stale'
+              | 'failed';
           }[];
         };
       };

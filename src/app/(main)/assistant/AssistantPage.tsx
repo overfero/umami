@@ -102,6 +102,10 @@ export function AssistantPage() {
   const [visual, setVisual] = useState<{ chatId: string; jobs: VisualJob[] } | null>(null);
   const visualChatId = chat?.visualJobsEnabled ? chat.id : null;
   const controller = useRef<AbortController | null>(null);
+  const visualMessages = useRef(chat?.messages);
+  useEffect(() => {
+    visualMessages.current = chat?.messages;
+  }, [chat?.messages]);
   const selection = useRef(0);
   const log = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
@@ -150,7 +154,32 @@ export function AssistantPage() {
           abort.signal,
         );
         const jobs: VisualJob[] = await response.json();
-        if (!abort.signal.aborted) setVisual({ chatId, jobs });
+        if (abort.signal.aborted) return;
+        setVisual({ chatId, jobs });
+        const settled = new Set(
+          jobs
+            .filter(
+              job =>
+                ['inspected', 'inspection-failed'].includes(job.status) &&
+                !visualMessages.current?.some(message => message.id === job.id),
+            )
+            .map(job => job.id),
+        );
+        if (settled.size) {
+          const history: AssistantChat = await (
+            await request(ASSISTANT_API.chat(chatId), 'GET', undefined, abort.signal)
+          ).json();
+          if (abort.signal.aborted) return;
+          // Merge only committed background messages; never overwrite the live turn/session.
+          setChat(value => {
+            if (value?.id !== chatId) return value;
+            const known = new Set(value.messages.map(message => message.id));
+            const added = history.messages.filter(
+              message => settled.has(message.id) && !known.has(message.id),
+            );
+            return added.length ? { ...value, messages: [...value.messages, ...added] } : value;
+          });
+        }
         // Terminal evidence can still become stale (revision/access/expiry); keep rechecking it.
         if (!jobs.length) delay = 10_000;
       } catch (error) {
@@ -533,7 +562,9 @@ export function AssistantPage() {
                     {visual.jobs.map(job => (
                       <p key={job.id} data-visual-job-status={job.status}>
                         Visual check: {job.status}
-                        {job.status === 'screenshot-ready' && ' (not visually verified)'}
+                        {['screenshot-ready', 'inspecting', 'inspection-failed'].includes(
+                          job.status,
+                        ) && ' (not visually verified)'}
                       </p>
                     ))}
                   </section>

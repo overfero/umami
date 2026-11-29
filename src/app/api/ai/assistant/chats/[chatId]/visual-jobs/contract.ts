@@ -16,7 +16,7 @@ export const operations = [
     auth: 'bearer',
     operation: {
       operationId: 'getAiAssistantChatVisualJobs',
-      summary: 'Poll render status for an owned assistant chat (no screenshots or receipts)',
+      summary: 'Poll visual check status for an owned assistant chat (no screenshots or receipts)',
       requestParams: { path: z.object({ chatId: z.uuid() }) },
       responses: {
         200: jsonResponse(

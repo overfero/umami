@@ -96,6 +96,7 @@ export function offlineFixtureRuntime(
   env: Record<string, string | undefined>,
   cwd: string,
   now = Date.now(),
+  { vision = false } = {},
 ) {
   if (env.AI_OFFLINE_FIXTURE === undefined) return null;
   const fail = () => {
@@ -121,6 +122,19 @@ export function offlineFixtureRuntime(
     receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
     if (!lstatSync(provider).isFile()) fail();
     providerHash = sha256(readFileSync(provider));
+    if (vision) {
+      const offlineVision = resolve(
+        cwd,
+        'src/lib/ai/assistant/analyst/render-queue/offline-vision.mjs',
+      );
+      if (
+        !lstatSync(offlineVision).isFile() ||
+        receipt.visionSha256 !== sha256(readFileSync(offlineVision)) ||
+        env.NODE_ENV !== 'production' ||
+        !/^analyst_fixture_[a-f0-9]{24}$/.test(schema!)
+      )
+        fail();
+    }
     if (env.NODE_ENV === 'production')
       buildId = readFileSync(join(root, '.next/BUILD_ID'), 'utf8').trim();
   } catch {

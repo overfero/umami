@@ -136,33 +136,36 @@ export function captureRenderTarget(userId: string, boardId: string, signal: Abo
 
 /** A background grant survives turn settlement, not task cancellation/deletion/expiry. */
 export function currentRenderTarget(job: TaskScope & RenderTarget, signal: AbortSignal) {
-  return withAiRead(async () => {
-    const scope = { userId: job.userId, chatId: job.chatId };
-    const task = await getAiQueryScope()!.tx.analystTask.findFirst({
-      where: {
-        id: job.taskId,
-        ...scope,
-        chat: { userId: job.userId },
-        status: { in: ['running', 'awaiting_user', 'complete', 'blocked'] },
-        expiresAt: { gt: new Date() },
-      },
-      select: { id: true },
-    });
-    if (!task) return false;
-    const latest = await captureTarget(job.userId, job.boardId);
-    if (!latest || latest.boardRevision !== job.boardRevision) return false;
-    const keys = Object.keys(latest.analysisRevisions);
-    if (
-      keys.length !== Object.keys(job.analysisRevisions).length ||
-      keys.some(key => latest.analysisRevisions[key] !== job.analysisRevisions[key])
-    )
-      return false;
-    return (
-      latest.expectedWidgets.length === job.expectedWidgets.length &&
-      latest.expectedWidgets.every((widget, index) => {
-        const expected = job.expectedWidgets[index];
-        return widget.id === expected.id && widget.definitionHash === expected.definitionHash;
-      })
-    );
-  }, signal);
+  return withAiRead(() => currentRenderTargetInScope(job), signal);
+}
+
+/** Reuse the same authority checks inside the short primary settlement transaction. */
+export async function currentRenderTargetInScope(job: TaskScope & RenderTarget) {
+  const scope = { userId: job.userId, chatId: job.chatId };
+  const task = await getAiQueryScope()!.tx.analystTask.findFirst({
+    where: {
+      id: job.taskId,
+      ...scope,
+      chat: { userId: job.userId },
+      status: { in: ['running', 'awaiting_user', 'complete', 'blocked'] },
+      expiresAt: { gt: new Date() },
+    },
+    select: { id: true },
+  });
+  if (!task) return false;
+  const latest = await captureTarget(job.userId, job.boardId);
+  if (!latest || latest.boardRevision !== job.boardRevision) return false;
+  const keys = Object.keys(latest.analysisRevisions);
+  if (
+    keys.length !== Object.keys(job.analysisRevisions).length ||
+    keys.some(key => latest.analysisRevisions[key] !== job.analysisRevisions[key])
+  )
+    return false;
+  return (
+    latest.expectedWidgets.length === job.expectedWidgets.length &&
+    latest.expectedWidgets.every((widget, index) => {
+      const expected = job.expectedWidgets[index];
+      return widget.id === expected.id && widget.definitionHash === expected.definitionHash;
+    })
+  );
 }

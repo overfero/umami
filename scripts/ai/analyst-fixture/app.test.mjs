@@ -45,7 +45,9 @@ function fakeCheckout() {
     cpSync(resolve(entry), join(dir, entry));
   for (const entry of ['prisma', 'scripts/ai/analyst-fixture'])
     cpSync(resolve(entry), join(dir, entry), { recursive: true });
-  mkdirSync(join(dir, 'src'));
+  const queue = 'src/lib/ai/assistant/analyst/render-queue';
+  mkdirSync(join(dir, queue), { recursive: true });
+  cpSync(resolve(queue, 'offline-vision.mjs'), join(dir, queue, 'offline-vision.mjs'));
   mkdirSync(join(dir, 'public'));
   for (const name of CANARY) {
     writeFileSync(join(dir, name), `${KEY}=leaked\nAI_PROVIDER_KEY=sk-canary\n`);
@@ -185,6 +187,7 @@ test('launcher receipt binds root, nonce hash, provider hash and BUILD_ID; never
     assert.equal(receipt.root, realpathSync(project));
     assert.equal(receipt.buildId, 'build-1');
     assert.match(receipt.providerSha256, /^[0-9a-f]{64}$/);
+    assert.match(receipt.visionSha256, /^[a-f0-9]{64}$/);
     assert.ok(Date.now() - receipt.issuedAt < 60_000);
   } finally {
     rmSync(project, { recursive: true, force: true });
