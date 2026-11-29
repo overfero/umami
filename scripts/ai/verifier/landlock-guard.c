@@ -283,24 +283,69 @@ static int worker(int parent, const char *stage, const char *scratch, int platfo
     return -1;
 }
 
+static int preflight_error(const char *operation, int code) {
+    // Fixed labels and numeric errno only; no stage path, command, arguments, or environment.
+    fprintf(stderr, "Landlock preflight: %s (errno=%d)\n", operation, code);
+    return 125;
+}
+
+static int preflight_failed(const char *operation) {
+    return preflight_error(operation, errno);
+}
+
 int main(int argc, char **argv) {
-    if (getuid() == 0 || getuid() != geteuid() || getgid() != getegid() || abi() < 4) return 125;
-    if (argc == 2 && (!strcmp(argv[1], "--preflight") || !strcmp(argv[1], "--preflight-platform"))) {
+    int preflight = argc == 2 && (!strcmp(argv[1], "--preflight") || !strcmp(argv[1], "--preflight-platform"));
+    if (getuid() == 0 || getuid() != geteuid() || getgid() != getegid()) {
+        return preflight ? preflight_error("unprivileged uid/gid required", EPERM) : 125;
+    }
+    if (abi() < 4) return preflight ? preflight_failed("Landlock ABI >= 4 required") : 125;
+    if (preflight) {
         int platform = !strcmp(argv[1], "--preflight-platform");
+        struct sigaction action = { .sa_handler = stop };
+        sigemptyset(&action.sa_mask);
+        if (sigaction(SIGTERM, &action, NULL) || sigaction(SIGINT, &action, NULL))
+            return preflight_failed("sigaction");
+        if (prctl(PR_SET_DUMPABLE, 0)) return preflight_failed("PR_SET_DUMPABLE");
+        if (prctl(PR_SET_CHILD_SUBREAPER, 1)) return preflight_failed("PR_SET_CHILD_SUBREAPER");
+        if (prctl(PR_SET_PDEATHSIG, SIGTERM)) return preflight_failed("PR_SET_PDEATHSIG");
+        if (setsid() == -1) return preflight_failed("setsid");
+        if (syscall(SYS_close_range, 3U, ~0U, 0)) return preflight_failed("close_range");
+        int timer = arm(2), ready[2];
+        if (timer < 0 || pipe2(ready, O_CLOEXEC)) return preflight_failed("timer/pipe");
+        close(timer);
+        close(ready[0]);
+        close(ready[1]);
+        pid_t child = fork();
+        if (child < 0) return preflight_failed("fork");
+        if (child == 0) _exit(0);
+        int life_probe = syscall(SYS_pidfd_open, child, 0);
+        int pidfd_ok = life_probe >= 0 && syscall(SYS_pidfd_send_signal, life_probe, 0, NULL, 0) == 0;
+        int saved_errno = errno;
+        if (life_probe >= 0) close(life_probe);
+        if (waitpid(child, NULL, 0) != child) return preflight_failed("waitpid");
+        if (!pidfd_ok) return preflight_error("pidfd", saved_errno);
+        if (limit(RLIMIT_CORE, 0) || limit(RLIMIT_FSIZE, 64 * 1024 * 1024) || limit(RLIMIT_NOFILE, 1024))
+            return preflight_failed("rlimit");
+        if (drop_caps()) return preflight_failed("clear capabilities");
         if (platform) {
             int children = owned_children();
             int life = syscall(SYS_pidfd_open, getpid(), 0);
-            if (children < 0 || life < 0 || syscall(SYS_pidfd_send_signal, life, 0, NULL, 0)) return 125;
+            if (children < 0 || life < 0 || syscall(SYS_pidfd_send_signal, life, 0, NULL, 0))
+                return preflight_failed("proc children or self pidfd");
             close(children);
             close(life);
         }
         const struct { uint64_t fs, net; } rights = { (1ULL << 15) - 1, 3 };
         int rules = syscall(SYS_landlock_create_ruleset, &rights, sizeof(rights), 0);
         if (rules < 0 || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
-            syscall(SYS_landlock_restrict_self, rules, 0) || close(rules) || seccomp_policy(platform)) return 125;
-        if (socket(AF_INET, SOCK_STREAM, 0) != -1 || errno != EPERM) return 125;
-        if (kill(getpid(), 0) != -1 || errno != EPERM) return 125;
-        return open("/proc/self/status", O_RDONLY) == -1 && errno == EACCES ? 0 : 125;
+            syscall(SYS_landlock_restrict_self, rules, 0) || close(rules) || seccomp_policy(platform))
+            return preflight_failed("Landlock/seccomp install");
+        if (socket(AF_INET, SOCK_STREAM, 0) != -1 || errno != EPERM)
+            return preflight_failed("socket denial");
+        if (kill(getpid(), 0) != -1 || errno != EPERM) return preflight_failed("signal denial");
+        if (open("/proc/self/status", O_RDONLY) != -1 || errno != EACCES)
+            return preflight_failed("filesystem denial");
+        return stopping ? preflight_error("interrupted", EINTR) : 0;
     }
     if (argc < 7) return 125;
     int app = atoi(argv[1]), seconds = atoi(argv[5]);

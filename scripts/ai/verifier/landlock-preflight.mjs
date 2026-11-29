@@ -23,7 +23,7 @@ try {
   const platformManaged = process.argv[2] === '--platform-managed';
   const smoke = spawnSync(guard, [platformManaged ? '--preflight-platform' : '--preflight'], {
     timeout: 3000,
-    stdio: 'ignore',
+    stdio: ['ignore', 'ignore', 'inherit'],
   });
   if (smoke.status !== 0)
     throw new Error('Landlock/seccomp or required platform process-control primitives unavailable');

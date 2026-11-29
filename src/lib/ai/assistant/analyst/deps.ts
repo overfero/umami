@@ -326,9 +326,12 @@ type RestrictedPort = Omit<VerifierPort, 'render'> & {
 export function restrictedVerifier(
   authorize: (scope: VerifierScope) => Promise<boolean>,
   background = false,
+  beforeCanvas?: () => Promise<void>,
 ) {
   const launcher = verifierLauncher();
-  if (!launcher) return null;
+  // Platform cleanup requires durable per-user admission; never use this launcher inline.
+  if (!launcher || (!background && isRestrictedLauncher(launcher, 'landlock-platform')))
+    return null;
   return createVerifierPort({
     enabled: true,
     launcher,
@@ -339,6 +342,7 @@ export function restrictedVerifier(
     ...(process.env.NODE_ENV === 'production'
       ? {
           renderer: async request => {
+            if (request.path === '/canvas') await beforeCanvas?.();
             const renderer = await createBuiltRenderer({
               root: process.cwd(),
               port: Number(process.env.PORT ?? 3000),

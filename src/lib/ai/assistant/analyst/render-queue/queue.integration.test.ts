@@ -129,9 +129,14 @@ afterEach(async () => {
   // Workers have stopped. Delete only this case's chats (which cascade to retained jobs)
   // and any detached slots left by a failed assertion. Never touch the browser fixture's rows.
   const jobIds = [...testChats.values()].filter((id): id is string => id !== null);
+  const { Prisma } = await import('@/generated/prisma/client');
   await prisma.client.$transaction([
     prisma.client.aiChat.deleteMany({ where: { id: { in: [...testChats.keys()] } } }),
-    prisma.client.analystRenderSlot.deleteMany({ where: { jobId: { in: jobIds } } }),
+    ...jobIds.map(id =>
+      prisma.client.$executeRaw(
+        Prisma.sql`DELETE FROM analyst_render_slot WHERE job_id = ${id}::uuid`,
+      ),
+    ),
   ]);
   testChats.clear();
 });
@@ -162,7 +167,7 @@ async function submit(principal = userId) {
 
 type Lease = import('./store').RenderLease;
 
-function worker() {
+function worker(platformManaged = false) {
   const child = fork(new URL('./queue-worker.fixture.ts', import.meta.url), [], {
     execArgv: ['--import', 'tsx'],
     serialization: 'advanced',
@@ -188,7 +193,7 @@ function worker() {
   }
   return {
     async claim(): Promise<Lease | null> {
-      return (await send('claim')).job;
+      return (await send(platformManaged ? 'claim-platform' : 'claim')).job;
     },
     async stop() {
       await ready.catch(() => undefined);
@@ -201,7 +206,7 @@ function worker() {
 }
 
 test.skipIf(!enabled)(
-  'admits two replicas by default, skipping a queued job for a busy user',
+  'admits independent principals across replicas but keeps the same user waiting through handoff',
   async () => {
     const first = await submit();
     const same = await submit();
@@ -210,21 +215,27 @@ test.skipIf(!enabled)(
     const workers = [worker(), worker(), worker()];
     try {
       const claims = await Promise.all(workers.map(w => w.claim()));
-      expect(claims.filter(Boolean)).toHaveLength(2);
-      expect(claims.map(job => job?.id)).toEqual(expect.arrayContaining([first.id, second.id]));
-      const blocked = workers[claims.indexOf(null)];
+      expect(claims.map(job => job?.id).sort()).toEqual([first.id, second.id, waiting.id].sort());
+      const blocked = workers[0];
       const otherLease = claims.find(job => job?.id === second.id)!;
 
-      // Publishing the screenshot frees the render slot without waiting for an inspector.
       const rendered = claims.find(job => job?.id === first.id)!;
+      expect(await blocked.claim()).toBeNull();
       expect(await queue.finishRender(rendered, syntheticEvidence(rendered))).toBe(1);
+      expect(await blocked.claim()).toBeNull();
+      const inspection = await import('./inspection-store');
+      const inspect = await inspection.claimInspection();
+      expect(inspect?.id).toBe(first.id);
+      expect(await blocked.claim()).toBeNull();
+      const { runQueuedInspection } = await import('./inspection-worker');
+      await runQueuedInspection(inspect!, first.signal, async () => ({
+        allowed: async () => true,
+        inspect: syntheticReply,
+      }));
       const next = await blocked.claim();
       expect(next?.id).toBe(same.id);
-      expect(await workers[claims.indexOf(rendered)].claim()).toBeNull();
       expect(await queue.finishRender(next!, { status: 'failed' })).toBe(1);
-      const last = await blocked.claim();
-      expect(last?.id).toBe(waiting.id);
-      expect(await queue.finishRender(last!, { status: 'failed' })).toBe(1);
+      await queue.finishRender(claims.find(job => job?.id === waiting.id)!, { status: 'failed' });
       expect(await queue.finishRender(otherLease, { status: 'failed' })).toBe(1);
     } finally {
       await Promise.all(workers.map(w => w.stop()));
@@ -244,60 +255,14 @@ async function expireAttempt(id: string) {
   ]);
 }
 
-async function setLimit(limit: string) {
-  const { Prisma } = await import('@/generated/prisma/client');
-  return prisma.client.$executeRaw(Prisma.sql`
-    UPDATE analyst_render_config SET max_active = ${limit}::text::integer WHERE id = 1`);
-}
-
 test.skipIf(!enabled)(
-  'applies one shared override and rejects invalid values without changing it',
+  'strict mode retains the user slot after process death, then fences the old owner on recovery',
   async () => {
     const first = await submit();
-    const waiting = await submit(other);
-    const workers = [worker(), worker()];
-    try {
-      expect(await setLimit('1')).toBe(1);
-      for (const value of ['0', '-1', '9', '1.5', 'not-a-number', '']) {
-        await expect(setLimit(value)).rejects.toThrow();
-      }
-      const claims = await Promise.all(workers.map(w => w.claim()));
-      const active = claims.find(Boolean)!;
-      expect(claims.filter(Boolean).map(job => job!.id)).toEqual([first.id]);
-      const idle = workers[claims.indexOf(null)];
-      expect(await idle.claim()).toBeNull();
-      expect(await setLimit('2')).toBe(1);
-      const next = await idle.claim();
-      expect(next?.id).toBe(waiting.id);
-      // Lowering the limit does not evict an active worker or open a new slot prematurely.
-      expect(await setLimit('1')).toBe(1);
-      const queued = await submit(third);
-      expect(await queue.ownsLease(next!)).toBe(true);
-      expect(await queue.ownsLease(active)).toBe(true);
-      expect(await queue.finishRender(active, { status: 'failed' })).toBe(1);
-      const freed = workers[claims.indexOf(active)];
-      expect(await freed.claim()).toBeNull();
-      expect(await queue.finishRender(next!, { status: 'failed' })).toBe(1);
-      const last = await freed.claim();
-      expect(last?.id).toBe(queued.id);
-      expect(await queue.finishRender(last!, { status: 'failed' })).toBe(1);
-    } finally {
-      await Promise.all(workers.map(w => w.stop()));
-      await setLimit('2');
-    }
-  },
-  30_000,
-);
-
-test.skipIf(!enabled)(
-  'retains capacity after process death, then fences the old owner on recovery',
-  async () => {
-    const first = await submit();
-    const waiting = await submit(other);
+    const waiting = await submit();
     const dead = worker();
     const survivor = worker();
     try {
-      await setLimit('1');
       const lost = await dead.claim();
       expect(lost?.id).toBe(first.id);
       await dead.stop();
@@ -319,10 +284,41 @@ test.skipIf(!enabled)(
       ]);
     } finally {
       await Promise.all([dead.stop(), survivor.stop()]);
-      await setLimit('2');
     }
   },
   30_000,
+);
+
+test.skipIf(!enabled)(
+  'an expired, deleted platform claim still excludes its user after replica death, but not other users',
+  async () => {
+    const first = await submit();
+    const same = await submit();
+    const independent = await submit(other);
+    const lost = worker(true);
+    const healthy = worker();
+    try {
+      const claim = await lost.claim();
+      expect(claim?.id).toBe(first.id);
+      await lost.stop(); // Before any cleanup error or success can be reported.
+      await expireAttempt(first.id);
+      expect((await healthy.claim())?.id).toBe(independent.id);
+      await prisma.client.aiChat.delete({ where: { id: first.chatId } });
+      expect(await healthy.claim()).toBeNull();
+      const { Prisma } = await import('@/generated/prisma/client');
+      // Simulate exact-token operator release AFTER external teardown confirmation.
+      expect(
+        await prisma.client.$executeRaw(Prisma.sql`DELETE FROM analyst_render_slot
+        WHERE job_id = ${first.id}::uuid AND user_id = ${claim!.userId}::uuid
+          AND lease_token = ${claim!.token}::uuid AND phase = 'render'
+          AND cleanup_required AND lease_until <= clock_timestamp()`),
+      ).toBe(1);
+      expect((await healthy.claim())?.id).toBe(same.id);
+    } finally {
+      await Promise.all([lost.stop(), healthy.stop()]);
+    }
+  },
+  20_000,
 );
 
 function deferred() {
@@ -334,13 +330,15 @@ function deferred() {
 }
 
 test.skipIf(!enabled)(
-  'holds capacity through restricted cleanup and retains an unconfirmed slot until expiry',
+  'holds capacity through restricted cleanup and fences the user after an unconfirmed cleanup',
   async () => {
     const first = await submit();
     const cleaning = deferred();
     const releaseCleanup = deferred();
     const shutdown = new AbortController();
-    const { createDockerLauncher } = await import('@/lib/analyst-verifier/launcher.mjs');
+    const { createDockerLauncher, isFencedLauncher } = await import(
+      '@/lib/analyst-verifier/launcher.mjs'
+    );
     const { registerIsolatedLauncher } = await import('@/lib/analyst-verifier/port.mjs');
     let confirmCleanup = true;
     // Only the Docker CLI is replaced. Use real saved query preparation, the restricted dispatcher's
@@ -366,14 +364,15 @@ test.skipIf(!enabled)(
       }
       return Object.assign(proc, { kill: () => close(null) });
     };
-    registerIsolatedLauncher(createDockerLauncher({ spawn: fakeDocker as any }));
+    const launcher = createDockerLauncher({ spawn: fakeDocker as any });
+    registerIsolatedLauncher(launcher);
     const replica = worker();
     let run: ReturnType<typeof import('./worker').runQueuedRender> | undefined;
     try {
       const job = await queue.claimRender();
       expect(job?.id).toBe(first.id);
       const waiting = await submit();
-      // There is spare global capacity, but the active principal cannot use a second slot.
+      // The active principal cannot use a second slot.
       // Warm the competing worker's connection before the launcher's cleanup deadline starts.
       expect(await replica.claim()).toBeNull();
       const { runQueuedRender } = await import('./worker');
@@ -395,24 +394,38 @@ test.skipIf(!enabled)(
       const next = await replica.claim();
       expect(next?.id).toBe(waiting.id);
 
-      // On the next attempt the daemon cannot prove absence. Ending the worker iteration is not
-      // permission to free either the global slot or the per-user slot before lease recovery.
+      // On the next attempt the daemon cannot prove absence. Ending the worker iteration or
+      // expiring its lease is not permission to free this user's slot.
       confirmCleanup = false;
       run = runQueuedRender(next!, shutdown.signal);
       await expect(run).rejects.toThrow('worker_cleanup_failed');
+      expect(isFencedLauncher(launcher)).toBe(true);
+      expect(() => launcher.launch()).toThrow('worker_cleanup_failed');
       const sameUser = await submit();
       const secondUser = await submit(other);
       const thirdUser = await submit(third);
       const active = await replica.claim();
       expect(active?.id).toBe(secondUser.id);
+      const thirdLease = await queue.claimRender();
+      expect(thirdLease?.id).toBe(thirdUser.id);
       expect(await queue.claimRender()).toBeNull();
       await expireAttempt(next!.id);
-      for (const expected of [waiting, sameUser, thirdUser]) {
+      expect(await queue.claimRender()).toBeNull();
+      const { Prisma } = await import('@/generated/prisma/client');
+      // Simulate independent operator teardown of this exact attempt.
+      expect(
+        await prisma.client.$executeRaw(Prisma.sql`DELETE FROM analyst_render_slot
+        WHERE job_id = ${next!.id}::uuid AND user_id = ${next!.userId}::uuid
+          AND lease_token = ${next!.token}::uuid AND phase = 'render'
+          AND cleanup_required AND lease_until <= clock_timestamp()`),
+      ).toBe(1);
+      for (const expected of [waiting, sameUser]) {
         const claimed = await queue.claimRender();
         expect(claimed?.id).toBe(expected.id);
         expect(await queue.finishRender(claimed!, { status: 'failed' })).toBe(1);
       }
       expect(await queue.finishRender(active!, { status: 'failed' })).toBe(1);
+      expect(await queue.finishRender(thirdLease!, { status: 'failed' })).toBe(1);
     } finally {
       releaseCleanup.resolve();
       shutdown.abort();
@@ -551,16 +564,16 @@ test.skipIf(!enabled)(
   },
 );
 
-async function screenshotReady() {
-  const submitted = await submit();
+async function screenshotReady(principal = userId) {
+  const submitted = await submit(principal);
   const render = await queue.claimRender();
   expect(render?.id).toBe(submitted.id);
   expect(await queue.finishRender(render!, syntheticEvidence(render!))).toBe(1);
   // Observe the intermediate state before giving the independently scheduled inspector a claim.
-  expect(await service.chatVisualJobs(userId, submitted.chatId, submitted.signal)).toEqual([
+  expect(await service.chatVisualJobs(principal, submitted.chatId, submitted.signal)).toEqual([
     { id: submitted.id, status: 'screenshot-ready' },
   ]);
-  expect(await messages(submitted.chatId, submitted.id)).toHaveLength(0);
+  expect(await messages(submitted.chatId, submitted.id, principal)).toHaveLength(0);
   return submitted;
 }
 
@@ -575,14 +588,14 @@ const syntheticReply: VisionProvider['inspect'] = async panels => ({
   ),
 });
 
-async function messages(chatId: string, jobId: string) {
+async function messages(chatId: string, jobId: string, principal = userId) {
   const { store } = await import('../../store');
-  const chat = await store.get(userId, chatId);
+  const chat = await store.get(principal, chatId);
   return chat?.messages.filter(message => message.id === jobId);
 }
 
 test.skipIf(!enabled)(
-  'inspection is independently serialized, and expiry after dispatch cannot resend or duplicate the originating chat result',
+  'inspection permits independent users, and expiry after dispatch cannot resend or duplicate the originating chat result',
   async () => {
     const { id, chatId, signal } = await screenshotReady();
     const inspection = await import('./inspection-store');
@@ -593,13 +606,18 @@ test.skipIf(!enabled)(
     expect(claims).toHaveLength(1);
     const first = claims[0]!;
     expect(first.id).toBe(id);
-    const another = await submit();
-    const render = await queue.claimRender();
-    expect(render?.id).toBe(another.id);
+    const same = await submit();
+    expect(await queue.claimRender()).toBeNull();
+    const another = await screenshotReady(other);
     expect(await service.chatVisualJobs(userId, chatId, signal)).toEqual([
       { id, status: 'inspecting' },
     ]);
-    expect(await queue.finishRender(render!, syntheticEvidence(render!))).toBe(1);
+    const independent = await inspection.claimInspection();
+    expect(independent?.id).toBe(another.id);
+    await runQueuedInspection(independent!, signal, async () => ({
+      allowed: async () => true,
+      inspect: syntheticReply,
+    }));
     expect(await inspection.claimInspection()).toBeNull();
     let disclosures = 0;
     const provider = async (): Promise<VisionProvider> => ({
@@ -608,8 +626,14 @@ test.skipIf(!enabled)(
         disclosures++;
         const { Prisma } = await import('@/generated/prisma/client');
         // Simulate losing the lease after the provider has received input, then returning late.
-        await prisma.client.$executeRaw(Prisma.sql`UPDATE analyst_render_job
-        SET inspection_until = clock_timestamp() - interval '1 second' WHERE id = ${id}::uuid`);
+        await prisma.client.$transaction([
+          prisma.client.$executeRaw(
+            Prisma.sql`UPDATE analyst_render_job SET inspection_until = clock_timestamp() - interval '1 second' WHERE id = ${id}::uuid`,
+          ),
+          prisma.client.$executeRaw(
+            Prisma.sql`UPDATE analyst_render_slot SET lease_until = clock_timestamp() - interval '1 second' WHERE job_id = ${id}::uuid`,
+          ),
+        ]);
         return syntheticReply(panels, abort);
       },
     });
@@ -624,17 +648,57 @@ test.skipIf(!enabled)(
     expect(await service.chatVisualJobs(userId, chatId, signal)).toEqual([
       { id, status: 'inspection-failed' },
     ]);
-    expect(await messages(another.chatId, id)).toHaveLength(0);
-    const next = await inspection.claimInspection();
-    expect(next?.id).toBe(another.id);
-    await runQueuedInspection(next!, signal, async () => ({
-      allowed: async () => true,
-      inspect: syntheticReply,
-    }));
-    expect(await messages(another.chatId, another.id)).toHaveLength(1);
-    expect(await service.chatVisualJobs(userId, another.chatId, signal)).toEqual([
+    expect(await messages(another.chatId, id, other)).toHaveLength(0);
+    expect((await queue.claimRender())?.id).toBe(same.id);
+    expect(await messages(another.chatId, another.id, other)).toHaveLength(1);
+    expect(await service.chatVisualJobs(other, another.chatId, signal)).toEqual([
       { id: another.id, status: 'inspected' },
     ]);
+  },
+  20_000,
+);
+
+test.skipIf(!enabled)(
+  'deleting a chat during dispatch holds that user until the call returns without publishing',
+  async () => {
+    const first = await screenshotReady();
+    const same = await submit();
+    const otherJob = await screenshotReady(other);
+    const inspection = await import('./inspection-store');
+    const { runQueuedInspection } = await import('./inspection-worker');
+    const firstLease = await inspection.claimInspection();
+    expect(firstLease?.id).toBe(first.id);
+    const replica = worker();
+    let disclosures = 0;
+    let reachedProviderReturn = false;
+    try {
+      await runQueuedInspection(firstLease!, first.signal, async () => ({
+        allowed: async () => true,
+        async inspect(panels, abort) {
+          disclosures++;
+          await prisma.client.aiChat.delete({ where: { id: first.chatId } });
+          expect(await replica.claim()).toBeNull();
+          const parallel = await inspection.claimInspection();
+          expect(parallel?.id).toBe(otherJob.id);
+          await runQueuedInspection(parallel!, abort, async () => ({
+            allowed: async () => true,
+            inspect: syntheticReply,
+          }));
+          expect(await replica.claim()).toBeNull();
+          reachedProviderReturn = true;
+          return syntheticReply(panels, abort);
+        },
+      }));
+      expect(disclosures).toBe(1);
+      // The transport wraps failures, including assertion exceptions inside the fake provider.
+      expect(reachedProviderReturn).toBe(true);
+      expect(await messages(first.chatId, first.id)).toBeUndefined();
+      expect(await messages(otherJob.chatId, first.id, other)).toHaveLength(0);
+      expect(await messages(otherJob.chatId, otherJob.id, other)).toHaveLength(1);
+      expect((await replica.claim())?.id).toBe(same.id);
+    } finally {
+      await replica.stop();
+    }
   },
   20_000,
 );

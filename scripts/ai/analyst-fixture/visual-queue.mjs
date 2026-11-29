@@ -2,6 +2,7 @@
 // no remote provider and no substituted renderer. The launcher owns both server lifetimes.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { chromium, expect, request } from '@playwright/test';
 import { fixtureSchema } from '../../../src/lib/ai/fixture-database.mjs';
@@ -67,6 +68,8 @@ export async function testVisualQueue({
   port,
   databaseUrl,
   restartWithWorker,
+  startOverlapWorker,
+  overlapDirectory,
   dockerFree = false,
   backend = 'Bubblewrap',
   inspect = false,
@@ -143,26 +146,8 @@ export async function testVisualQueue({
     assert.deepEqual(actual, failureCheck.expected);
     failureCheck = undefined;
   }
-  async function waitForServer(label) {
-    stage = label;
-    failureCheck = { actual: null, expected: 200 };
-    await expect
-      .poll(
-        async () => {
-          try {
-            failureCheck.actual = (await api.get('/api/heartbeat', { timeout: 2000 })).status();
-          } catch {
-            failureCheck.actual = null;
-          }
-          return failureCheck.actual;
-        },
-        { timeout: 60_000 },
-      )
-      .toBe(200);
-    failureCheck = undefined;
-  }
   try {
-    await waitForServer('waiting for initial fixture heartbeat');
+    // The orchestrator has already challenged the exact initial child before calling us.
     const login = await call('login as fixture owner', 'post', '/api/auth/login', 200, {
       data: { username: 'admin', password: 'umami' },
     });
@@ -320,12 +305,154 @@ export async function testVisualQueue({
       Array.isArray(otherJobs) ? otherJobs.length : null,
       0,
     );
+    let overlap;
+    if (startOverlapWorker && overlapDirectory) {
+      stage = 'queueing same-user and independent-user fixture requests';
+      const credentials = { username: 'visual-overlap-admin', password: 'Synthetic-overlap-04!' };
+      await call('create independent synthetic owner', 'post', '/api/users', 200, {
+        headers,
+        data: { ...credentials, role: 'admin' },
+      });
+      const login = await json(
+        'independent synthetic login',
+        await call('login independent owner', 'post', '/api/auth/login', 200, {
+          data: credentials,
+        }),
+      );
+      check('independent token present', typeof login?.token === 'string' && !!login.token, true);
+      const independentHeaders = { authorization: `Bearer ${login.token}` };
+      const enqueue = async (authority, chatId) => {
+        const res = await call('queue overlap turn', 'post', `${chats}/${chatId}/turn`, 200, {
+          data: { message: prompt },
+          headers: authority,
+          timeout: 120_000,
+        });
+        await res.dispose();
+        const jobs = await json(
+          'read overlap queue',
+          await call('poll overlap chat', 'get', `${chats}/${chatId}/visual-jobs`, 200, {
+            headers: authority,
+          }),
+        );
+        check('one queued overlap job', jobSummary(jobs), {
+          count: 1,
+          status: 'queued',
+          idValid: true,
+          idMatches: true,
+          metadataOnly: true,
+        });
+        return { job: jobs[0].id, chatId, headers: authority };
+      };
+      const sameChat = await json(
+        'new same-owner chat',
+        await call('create same-user overlap chat', 'post', chats, 200, {
+          headers,
+          data: { title: 'Same-owner overlap fixture' },
+        }),
+      );
+      const otherChat = await json(
+        'new independent chat',
+        await call('create independent overlap chat', 'post', chats, 200, {
+          headers: independentHeaders,
+          data: { title: 'Independent overlap fixture' },
+        }),
+      );
+      check(
+        'overlap chat IDs valid',
+        uuid.test(sameChat?.id ?? '') && uuid.test(otherChat?.id ?? ''),
+        true,
+      );
+      overlap = {
+        same: await enqueue(headers, sameChat.id),
+        independent: await enqueue(independentHeaders, otherChat.id),
+      };
+      for (const job of [jobId, overlap.independent.job])
+        writeFileSync(join(overlapDirectory, `${job}.hold`), '', { mode: 0o600 });
+    }
     stage = 'closing originating chat tab';
     await first.close();
 
     stage = 'restarting fixture with worker';
-    await restartWithWorker();
-    await waitForServer('waiting for heartbeat after worker restart');
+    if (overlap) {
+      // Start both replicas concurrently: the private canvas gates are bounded and both
+      // workers must reach their gates before either is allowed to proceed.
+      // If one startup fails, let the other finish its bounded readiness check before
+      // unwinding so the caller's cleanup cannot race a still-pending spawn.
+      const started = await Promise.allSettled([restartWithWorker(), startOverlapWorker()]);
+      check(
+        'both worker invocations passed private readiness',
+        started.every(result => result.status === 'fulfilled'),
+        true,
+      );
+      const jobs = [jobId, overlap.independent.job];
+      const at = (job, phase) => join(overlapDirectory, `${job}.${phase}`);
+      const arrived = phase =>
+        expect
+          .poll(() => jobs.every(job => existsSync(at(job, phase))), { timeout: 14_000 })
+          .toBe(true);
+      // Fixed order: first user, second user, then the first user's second request.
+      const statuses = () =>
+        sql(`select string_agg(j.status, ':' order by requested.ordinality)
+        from unnest(ARRAY['${jobs[0]}'::uuid, '${jobs[1]}'::uuid, '${overlap.same.job}'::uuid])
+        with ordinality requested(id, ordinality) join analyst_render_job j on j.id = requested.id;`)
+          .split('\n')
+          .at(-1)
+          ?.split(':');
+      const release = phase => {
+        for (const job of jobs) writeFileSync(at(job, `${phase}.release`), '', { mode: 0o600 });
+      };
+      stage = 'wait for two native replicas at the private canvas gates';
+      try {
+        await arrived('canvas');
+        check(
+          'different app processes handle distinct users',
+          new Set(jobs.map(job => readFileSync(at(job, 'canvas'), 'utf8'))).size,
+          2,
+        );
+        check('two distinct users rendering; same user queued', statuses(), [
+          'rendering',
+          'rendering',
+          'queued',
+        ]);
+        release('canvas');
+        stage = 'wait for both native cleanup acknowledgments';
+        await arrived('cleanup');
+        check('same user still waiting before handoff', statuses(), [
+          'rendering',
+          'rendering',
+          'queued',
+        ]);
+      } finally {
+        release('canvas');
+        release('cleanup');
+      }
+      stage = 'wait for both additional jobs to complete';
+      await expect
+        .poll(statuses, { timeout: 90_000 })
+        .toEqual(['inspected', 'inspected', 'inspected']);
+      for (const entry of [overlap.same, overlap.independent]) {
+        const detail = await json(
+          'read additional originating chat',
+          await call(
+            'additional originating chat history',
+            'get',
+            `${chats}/${entry.chatId}`,
+            200,
+            { headers: entry.headers },
+          ),
+        );
+        check(
+          'single additional result in its own chat',
+          (detail?.messages ?? []).filter(
+            message => message?.id === entry.job && message.role === 'assistant',
+          ).length,
+          1,
+        );
+      }
+      console.log(
+        'Ticket 04: two native replicas rendered different users concurrently; same-user request waited through cleanup and all inspections persisted',
+      );
+    } else await restartWithWorker();
     // The Docker fixture repairs its draft; the 12-widget lane inspects its initial revision.
     const revision = dockerFree ? 1 : 2;
     const resultText = `Visual inspection of board revision ${revision} reported no issues in the captured screenshots.`;

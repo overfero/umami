@@ -6,20 +6,17 @@ import type { RestrictedReceipt } from '../deps';
 import { currentRenderTargetInScope } from './authority';
 import type { Observation } from './inspection-contract';
 import {
+  lockVisualAdmission,
   queueTransaction,
   readRenderTarget,
   type RenderTargetRow,
   type RenderEvidence,
 } from './store';
 
-const INSPECTION_LOCK = 1201484134;
-
-/** A separate deployment-wide slot, never held by query preparation or the renderer. */
+/** Transfer the same user's handoff slot, or acquire it for eligible pre-upgrade evidence. */
 export function claimInspection() {
   return queueTransaction(async tx => {
-    const [lock] = await tx.$queryRaw<{ locked: boolean }[]>(Prisma.sql`
-      SELECT pg_try_advisory_xact_lock(${INSPECTION_LOCK}::bigint) AS locked`);
-    if (!lock?.locked) return null;
+    await lockVisualAdmission(tx);
     const token = randomUUID();
     // A crash before dispatch can be retried once. After dispatch (even if the process
     // never got to send), or after exhausting attempts, recover for notification only.
@@ -28,12 +25,13 @@ export function claimInspection() {
     >(Prisma.sql`
       WITH candidate AS (
         SELECT id, (inspection_dispatched OR inspection_attempts >= 2) AS settlement_only
-        FROM analyst_render_job
+        FROM analyst_render_job candidate_job
         WHERE status = 'screenshot-ready' AND artifact_until > clock_timestamp()
           AND deadline_at > clock_timestamp() AND retain_until > clock_timestamp()
           AND inspection_attempts < 3
           AND (inspection_until IS NULL OR inspection_until <= clock_timestamp())
-          AND NOT EXISTS (SELECT 1 FROM analyst_render_job WHERE inspection_until > clock_timestamp())
+          AND NOT EXISTS (SELECT 1 FROM analyst_render_slot s WHERE s.user_id = candidate_job.user_id
+            AND NOT (s.phase = 'handoff' AND s.job_id = candidate_job.id))
         ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED)
       UPDATE analyst_render_job job SET inspection_token = ${token}::uuid,
         inspection_until = clock_timestamp() + interval '60 seconds',
@@ -41,14 +39,16 @@ export function claimInspection() {
       FROM candidate WHERE job.id = candidate.id
       RETURNING job.id, user_id, chat_id, task_id, board_id, board_revision, analysis_revisions,
         expected_widgets, candidate.settlement_only`);
-    return row
-      ? {
-          ...readRenderTarget(row),
-          id: row.id,
-          token,
-          settlementOnly: row.settlement_only,
-        }
-      : null;
+    if (!row) return null;
+    const changed = await tx.$executeRaw(Prisma.sql`
+      INSERT INTO analyst_render_slot (job_id, user_id, lease_token, lease_until, phase)
+      SELECT id, user_id, inspection_token, inspection_until, 'inspect'
+      FROM analyst_render_job WHERE id = ${row.id}::uuid
+      ON CONFLICT (job_id) DO UPDATE SET lease_token = EXCLUDED.lease_token,
+        lease_until = EXCLUDED.lease_until, phase = 'inspect'
+        WHERE analyst_render_slot.phase = 'handoff' AND analyst_render_slot.user_id = EXCLUDED.user_id`);
+    if (changed !== 1) throw new Error('inspection_slot_unavailable');
+    return { ...readRenderTarget(row), id: row.id, token, settlementOnly: row.settlement_only };
   });
 }
 
@@ -57,7 +57,9 @@ export type InspectionLease = NonNullable<Awaited<ReturnType<typeof claimInspect
 const owned = (job: InspectionLease) => Prisma.sql`
   id = ${job.id}::uuid AND user_id = ${job.userId}::uuid AND chat_id = ${job.chatId}::uuid
   AND task_id = ${job.taskId}::uuid AND inspection_token = ${job.token}::uuid
-  AND inspection_until > clock_timestamp()`;
+  AND inspection_until > clock_timestamp()
+  AND EXISTS (SELECT 1 FROM analyst_render_slot s WHERE s.job_id = analyst_render_job.id
+    AND s.phase = 'inspect' AND s.lease_token = ${job.token}::uuid AND s.lease_until > clock_timestamp())`;
 // Leave enough time for the provider deadline without relying on a synchronized worker clock.
 const eligible = (job: InspectionLease, minimumSeconds = 0) => Prisma.sql`${owned(job)}
   AND status = 'screenshot-ready' AND LEAST(inspection_until, artifact_until, deadline_at, retain_until)
@@ -85,6 +87,25 @@ export function ownsDispatchedInspection(job: InspectionLease) {
     const [row] = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
       SELECT id FROM analyst_render_job WHERE ${eligible(job, 27)} AND inspection_dispatched`);
     return !!row;
+  });
+}
+
+// End only the exact attempt after transport returned (or no call was made). Keep
+// a handoff if valid evidence still awaits bounded recovery; never lose per-user ordering.
+export function releaseInspection(job: InspectionLease) {
+  return queueTransaction(async tx => {
+    await lockVisualAdmission(tx);
+    const changed = await tx.$executeRaw(Prisma.sql`
+      UPDATE analyst_render_slot s SET phase = 'handoff',
+        lease_until = LEAST(j.artifact_until, j.deadline_at, j.retain_until)
+      FROM analyst_render_job j WHERE j.id = s.job_id AND j.status = 'screenshot-ready'
+        AND j.inspection_attempts < 3
+        AND LEAST(j.artifact_until, j.deadline_at, j.retain_until) > clock_timestamp()
+        AND s.job_id = ${job.id}::uuid AND s.lease_token = ${job.token}::uuid AND s.phase = 'inspect'`);
+    if (!changed)
+      await tx.$executeRaw(Prisma.sql`
+      DELETE FROM analyst_render_slot WHERE job_id = ${job.id}::uuid
+        AND lease_token = ${job.token}::uuid AND phase = 'inspect'`);
   });
 }
 

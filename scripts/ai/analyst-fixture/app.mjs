@@ -23,7 +23,11 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { provisionFixtureDatabase, cleanupFixtureDatabase } from './database.mjs';
 import { fixtureSchema } from '../../../src/lib/ai/fixture-database.mjs';
-import { withOwnedFixtureStartup, validateFixturePorts } from './startup.mjs';
+import {
+  withOwnedFixtureStartup,
+  assertFixturePortsFree,
+  waitForFixtureReady,
+} from './startup.mjs';
 import { validateBubblewrapRuntime } from '../../../src/lib/analyst-verifier/bubblewrap.mjs';
 import {
   validateLandlockRuntime,
@@ -259,7 +263,8 @@ export function fixtureEnv({
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const port = process.env.ANALYST_FIXTURE_PORT ?? '3327';
   const offPort = process.env.ANALYST_FIXTURE_FLAGS_OFF_PORT;
-  validateFixturePorts([port, offPort]);
+  const overlapPort = process.env.ANALYST_FIXTURE_OVERLAP_PORT;
+  await assertFixturePortsFree([port, offPort, overlapPort]);
   const flagsOff = process.env.ANALYST_FIXTURE_FLAGS === 'off';
   const built = process.env.ANALYST_FIXTURE_BUILT === '1';
   const visualQueue = process.env.ANALYST_FIXTURE_VISUAL_QUEUE === '1';
@@ -294,6 +299,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         : undefined;
   const verifierCgroup = landlock ? validateLandlockCgroup(landlockCgroup) : undefined;
   const schemaOnly = process.env.ANALYST_FIXTURE_SCHEMA_ONLY === '1';
+  if (overlapPort && (!dockerFree || !built || !inspect || schemaOnly))
+    throw new Error('Two-replica proof requires native render, inspection and real migrations');
   const verifier =
     !!verifierRuntime ||
     spawnSync('docker', ['image', 'inspect', 'umami-analyst-verifier:local'], { stdio: 'ignore' })
@@ -322,7 +329,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   });
   if (generated.status !== 0) throw new Error('prisma generate failed');
   await withOwnedFixtureStartup({
-    ports: [port, offPort],
+    ports: [port, offPort, overlapPort],
     provision: () => ({
       databaseUrl: provisionFixtureDatabase(dir, nonce.slice(0, 24), { schemaOnly }),
     }),
@@ -367,75 +374,98 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       const next = join(dir, 'node_modules/.bin/next');
       const children = [];
       let restartWithWorker;
-      const stopChild = child =>
-        new Promise(resolve => {
-          if (child.exitCode !== null || child.signalCode !== null || !child.pid) return resolve();
-          const timer = setTimeout(() => child.kill('SIGKILL'), 5000);
-          child.once('exit', () => {
-            clearTimeout(timer);
-            resolve();
-          });
+      let startOverlapWorker;
+      const exits = new Map();
+      const stopChild = async child => {
+        if (child.pid && child.exitCode === null && child.signalCode === null) {
           child.kill('SIGTERM');
-        });
-      if (built) {
-        // next.config validateSourceUrl requires a source pointer in production (build AND start).
-        const head = spawnSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
-        const sourceUrl = `https://github.com/giovannirandykusuma/umami/tree/${head}`;
-        // Build once, synthetic-only env (no host secrets); then start flags-on and, when asked,
-        // a flags-off server from the SAME build. Production servers stay small, unlike dev.
-        const build = spawnSync(next, ['build', '--webpack'], {
-          cwd: dir,
-          stdio: 'inherit',
-          env: {
-            ...fixtureEnv({ ...env, flagsOff: true }),
-            NODE_OPTIONS: '--max-old-space-size=4096',
-            BUILD_WORKERS: '1',
-            NEXT_PUBLIC_SOURCE_URL: sourceUrl,
-          },
-        });
-        if (build.status !== 0) throw new Error('next build failed');
-        writeReceipt(
-          dir,
-          nonce,
-          readFileSync(join(dir, '.next/BUILD_ID'), 'utf8').trim(),
-          databaseUrl,
-        );
-        const start = (p, off, renderWorker = false) => {
-          const child = spawn(next, ['start', '--hostname', '127.0.0.1', '--port', p], {
-            cwd: dir,
-            stdio: 'inherit',
-            env: {
-              ...fixtureEnv({ ...env, port: p, flagsOff: off, renderWorker }),
-              NEXT_PUBLIC_SOURCE_URL: sourceUrl,
-            },
-          });
-          child.on('error', () => {
-            /* Fixture readiness or the lifecycle wait fails below. */
-          });
-          children.push(child);
-          return child;
-        };
-        const first = start(port, flagsOff);
-        if (offPort) start(offPort, true);
-        restartWithWorker = async () => {
-          await stopChild(first);
-          start(port, false, true);
-        };
-      } else
-        children.push(
-          spawn(next, ['dev', '--webpack', '--hostname', '127.0.0.1', '--port', port], {
-            cwd: dir,
-            stdio: 'inherit',
-            env: fixtureEnv({ ...env, flagsOff }),
-          }),
-        );
+          const timer = setTimeout(() => child.kill('SIGKILL'), 5000);
+          try {
+            await exits.get(child);
+          } finally {
+            clearTimeout(timer);
+          }
+        }
+      };
       const stop = signal => {
         for (const child of children) child.kill(signal);
       };
       const onInterrupt = () => stop('SIGTERM');
       process.on('SIGINT', onInterrupt);
       process.on('SIGTERM', onInterrupt);
+      const nextCli = join(dir, 'node_modules/next/dist/bin/next');
+      if (overlapPort) mkdirSync(join(dir, '.visual-overlap'), { mode: 0o700 });
+      const start = async (p, off, mode, sourceUrl, renderWorker = false) => {
+        await assertFixturePortsFree([p]);
+        const key = randomBytes(32).toString('hex');
+        const child = spawn(
+          process.execPath,
+          [
+            nextCli,
+            mode,
+            ...(mode === 'dev' ? ['--webpack'] : []),
+            '--hostname',
+            '127.0.0.1',
+            '--port',
+            p,
+          ],
+          {
+            cwd: dir,
+            stdio: 'inherit',
+            env: {
+              ...fixtureEnv({ ...env, port: p, flagsOff: off, renderWorker }),
+              ...(sourceUrl ? { NEXT_PUBLIC_SOURCE_URL: sourceUrl } : {}),
+              ANALYST_FIXTURE_START_KEY: key,
+              ...(overlapPort && renderWorker ? { ANALYST_FIXTURE_OVERLAP: '1' } : {}),
+            },
+          },
+        );
+        children.push(child);
+        exits.set(
+          child,
+          new Promise(resolve => {
+            child.once('error', () => resolve({ code: 1 }));
+            child.once('exit', (code, signal) => resolve({ code, signal }));
+          }),
+        );
+        await waitForFixtureReady(p, child, key, mode === 'dev' ? 120_000 : undefined);
+        return child;
+      };
       try {
+        if (built) {
+          // next.config validateSourceUrl requires a source pointer in production (build AND start).
+          const head = spawnSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
+          const sourceUrl = `https://github.com/giovannirandykusuma/umami/tree/${head}`;
+          // Build once, synthetic-only env (no host secrets); then start flags-on and, when asked,
+          // a flags-off server from the SAME build. Production servers stay small, unlike dev.
+          const build = spawnSync(next, ['build', '--webpack'], {
+            cwd: dir,
+            stdio: 'inherit',
+            env: {
+              ...fixtureEnv({ ...env, flagsOff: true }),
+              NODE_OPTIONS: '--max-old-space-size=4096',
+              BUILD_WORKERS: '1',
+              NEXT_PUBLIC_SOURCE_URL: sourceUrl,
+            },
+          });
+          if (build.status !== 0) throw new Error('next build failed');
+          writeReceipt(
+            dir,
+            nonce,
+            readFileSync(join(dir, '.next/BUILD_ID'), 'utf8').trim(),
+            databaseUrl,
+          );
+          const first = await start(port, flagsOff, 'start', sourceUrl);
+          if (offPort) await start(offPort, true, 'start', sourceUrl);
+          restartWithWorker = async () => {
+            await stopChild(first);
+            await start(port, false, 'start', sourceUrl, true);
+          };
+          if (overlapPort)
+            startOverlapWorker = () => start(overlapPort, false, 'start', sourceUrl, true);
+        } else {
+          await start(port, flagsOff, 'dev');
+        }
         if (!children.length) throw new Error('Missing fixture child');
         if (visualQueue) {
           const { testVisualQueue } = await import('./visual-queue.mjs');
@@ -443,6 +473,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
             port,
             databaseUrl,
             restartWithWorker,
+            startOverlapWorker,
+            overlapDirectory: overlapPort ? join(dir, '.visual-overlap') : undefined,
             dockerFree,
             backend: platformManaged
               ? 'Landlock platform-managed'
@@ -480,15 +512,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
             );
           return;
         }
-        const outcome = await Promise.race(
-          children.map(
-            child =>
-              new Promise((resolve, reject) => {
-                child.once('error', reject);
-                child.once('exit', (code, signal) => resolve({ code, signal }));
-              }),
-          ),
-        );
+        const outcome = await Promise.race(exits.values());
         process.exitCode = outcome.code ?? 1;
         if (process.exitCode !== 0)
           throw new Error(`Fixture child failed (${outcome.code ?? outcome.signal})`);

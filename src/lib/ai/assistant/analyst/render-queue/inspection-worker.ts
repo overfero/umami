@@ -8,6 +8,7 @@ import {
   finishInspection,
   ownsDispatchedInspection,
   readInspectionEvidence,
+  releaseInspection,
   startInspectionDispatch,
   type InspectionLease,
   type InspectionResult,
@@ -23,17 +24,21 @@ export async function runQueuedInspection(
   shutdown: AbortSignal,
   resolveProvider: () => Promise<VisionProvider | null> = configuredVisionProvider,
 ) {
-  if (shutdown.aborted || !enabled()) return;
-  // The store uses PostgreSQL's clock to fence remaining lease/work time; this signal bounds
-  // the local attempt even if the app and database clocks differ.
-  const signal = AbortSignal.any([shutdown, AbortSignal.timeout(40_000)]);
-  // DB or authority errors before dispatch leave the claim for bounded lease recovery.
-  let result: InspectionResult;
-  if (!(await currentRenderTarget(job, signal))) result = { status: 'stale' };
-  else if (job.settlementOnly) result = { status: 'inspection-failed' };
-  else result = await inspect(job, signal, resolveProvider);
-  if (shutdown.aborted || !enabled()) return;
-  await finishInspection(job, result, AbortSignal.any([shutdown, AbortSignal.timeout(6500)]));
+  try {
+    if (shutdown.aborted || !enabled()) return;
+    // PostgreSQL fences remaining lease/work time; local elapsed time is bounded independently.
+    const signal = AbortSignal.any([shutdown, AbortSignal.timeout(40_000)]);
+    let result: InspectionResult;
+    if (!(await currentRenderTarget(job, signal))) result = { status: 'stale' };
+    else if (job.settlementOnly) result = { status: 'inspection-failed' };
+    else result = await inspect(job, signal, resolveProvider);
+    if (shutdown.aborted || !enabled()) return;
+    await finishInspection(job, result, AbortSignal.any([shutdown, AbortSignal.timeout(6500)]));
+  } finally {
+    // Job/chat deletion is not capacity release. The exact attempt ends only once this
+    // local call returns; a dead runner's slot expires at the original bounded deadline.
+    await releaseInspection(job);
+  }
 }
 
 async function inspect(

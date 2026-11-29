@@ -53,6 +53,21 @@ export function dockerArgs(name, image = VERIFIER_IMAGE) {
 }
 
 const launchers = new WeakMap();
+const fencedLaunchers = new WeakSet();
+export const isFencedLauncher = launcher => fencedLaunchers.has(launcher);
+
+function fencedCleanup(launcher, cleanup) {
+  return async options => {
+    try {
+      await cleanup(options);
+    } catch (error) {
+      // Only the explicit worker-exit category means teardown was confirmed.
+      if (error instanceof Error && error.message === 'worker_failed') throw error;
+      fencedLaunchers.add(launcher);
+      throw new Error('worker_cleanup_failed');
+    }
+  };
+}
 /** True only for launchers built here (the dispatcher's isolation precondition). */
 export const isRestrictedLauncher = (launcher, kind = undefined) =>
   launchers.has(launcher) && (kind === undefined || launchers.get(launcher) === kind);
@@ -63,6 +78,7 @@ export const isRestrictedLauncher = (launcher, kind = undefined) =>
 export function createDockerLauncher({ spawn = nodeSpawn, image = VERIFIER_IMAGE } = {}) {
   dockerArgs('validate', image);
   const launch = () => {
+    if (isFencedLauncher(launcher)) throw new Error('worker_cleanup_failed');
     const name = `umami-verifier-${randomBytes(8).toString('hex')}`;
     const proc = spawn('docker', dockerArgs(name, image), {
       stdio: ['pipe', 'pipe', 'ignore'],
@@ -105,7 +121,7 @@ export function createDockerLauncher({ spawn = nodeSpawn, image = VERIFIER_IMAGE
     };
     // Await normal --rm exit on success. On abort/failure stop the local launcher first,
     // then prove the uniquely named container is gone before releasing durable admission.
-    child.cleanup = ({ graceful = false } = {}) => {
+    child.cleanup = fencedCleanup(launcher, ({ graceful = false } = {}) => {
       cleanup ??= (async () => {
         const within = async (work, ms) => {
           let timer;
@@ -150,7 +166,7 @@ export function createDockerLauncher({ spawn = nodeSpawn, image = VERIFIER_IMAGE
         if (remaining !== '') throw new Error('worker_cleanup_failed');
       })();
       return cleanup;
-    };
+    });
     child.kill = () => {
       child.emit('error', new Error('invalid_worker_transport'));
       void child.cleanup().catch(() => undefined);
@@ -178,29 +194,17 @@ export function createLandlockLauncher({ runtime, cgroup } = {}) {
 /** @param {{ runtime?: string }} [options] */
 export function createPlatformLandlockLauncher({ runtime } = {}) {
   const stage = validateLandlockRuntime(runtime, { platformManaged: true });
-  let fenced = false;
-  return nativeLauncher('landlock-platform', () => {
-    if (fenced) throw new Error('worker_cleanup_failed');
-    const job = startPlatformLandlock(stage, [LANDLOCK_WORKER]);
-    return {
-      proc: job.proc,
-      async cleanup(options) {
-        try {
-          await job.cleanup(options);
-        } catch (error) {
-          if (error.message === 'worker_cleanup_failed') fenced = true;
-          throw error;
-        }
-      },
-    };
-  });
+  return nativeLauncher('landlock-platform', () => startPlatformLandlock(stage, [LANDLOCK_WORKER]));
 }
 
 function nativeLauncher(kind, start) {
   const launcher = Object.freeze({
     origin: VERIFIER_ORIGIN,
     launch() {
-      const { proc, cleanup } = start();
+      if (isFencedLauncher(launcher)) throw new Error('worker_cleanup_failed');
+      const job = start();
+      const { proc } = job;
+      const cleanup = fencedCleanup(launcher, options => job.cleanup(options));
       const child = new EventEmitter();
       let fragments = [];
       let bytes = 0;

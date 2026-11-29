@@ -121,18 +121,13 @@ model AnalystRenderJob {
   @@map("analyst_render_job")
 }
 
-model AnalystRenderConfig {
-  id        Int @id
-  maxActive Int @default(2) @map("max_active")
-
-  @@map("analyst_render_config")
-}
-
 model AnalystRenderSlot {
-  jobId      String   @id @map("job_id") @db.Uuid
-  userId     String   @unique @map("user_id") @db.Uuid
-  leaseToken String   @map("lease_token") @db.Uuid
-  leaseUntil DateTime @map("lease_until") @db.Timestamptz(6)
+  jobId           String   @id @map("job_id") @db.Uuid
+  userId          String   @unique @map("user_id") @db.Uuid
+  leaseToken      String   @map("lease_token") @db.Uuid
+  leaseUntil      DateTime @map("lease_until") @db.Timestamptz(6)
+  phase           String   @default("render") @db.VarChar(12)
+  cleanupRequired Boolean  @default(false) @map("cleanup_required")
 
   @@map("analyst_render_slot")
 }

@@ -14,9 +14,9 @@ if (
 const { claimRender } = await import('./store');
 const send = process.send.bind(process);
 process.on('message', async message => {
-  if (message !== 'claim') return;
+  if (message !== 'claim' && message !== 'claim-platform') return;
   try {
-    send({ job: await claimRender() });
+    send({ job: await claimRender({ platformManaged: message === 'claim-platform' }) });
   } catch {
     send({ error: 'Fixture worker claim failed' });
   }

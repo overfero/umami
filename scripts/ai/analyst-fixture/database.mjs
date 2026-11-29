@@ -59,18 +59,23 @@ export function provisionFixtureDatabase(root, nonce, { schemaOnly = false } = {
       },
     );
     if (schemaOnly) {
-      // `db push` cannot represent the singleton CHECKs or supply the config seed. Mirror
-      // just those invariants so the existing concurrency suite still exercises them.
       query(`set search_path to ${schema};
-        alter table analyst_render_config
-          add check (id = 1), add check (max_active between 1 and 8);
-        insert into analyst_render_config (id) values (1);
         -- Synthetic admin normally inserted by migration 01.
         insert into "user" (user_id, username, role, password) values (
           '41e2b680-648e-4b09-bcd7-3e2b10c06264', 'admin', 'admin',
           '$2b$10$BUli0c.muyCW1ErNJc3jL.vFRFtFJWrT8/GcR4A.sUdCznaXiqFXa'
         );`);
     }
+    if (
+      !schemaOnly &&
+      query(`set search_path to ${schema};
+      SELECT count(*) FROM _prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL
+        AND migration_name IN ('30_add_analyst_render_job', '31_add_analyst_inspection_stage',
+          '32_add_analyst_render_slots', '33_scope_visual_admission_per_user');`)
+        .split('\n')
+        .at(-1) !== '4'
+    )
+      throw new Error('Fixture requires applied visual migrations 30–33');
     const seed = readFileSync(join(root, 'scripts/ai/analyst-fixture/seed.sql'), 'utf8');
     if (
       !seed.startsWith('-- Idempotent synthetic seed') ||
