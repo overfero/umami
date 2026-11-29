@@ -364,9 +364,16 @@ export async function testVisualQueue({ port, databaseUrl, restartWithWorker, in
         { headers },
       );
       check('no result in unrelated chat', resultSummary(await unrelated.json()).count, 0);
-      await call('foreign chat cannot read result', 'get', `${chats}/${id}`, 404, {
-        headers: stranger,
-      });
+      checkPrivate(
+        'foreign chat history denial cache policy',
+        await call('foreign chat cannot read result', 'get', `${chats}/${id}`, 404, {
+          headers: stranger,
+        }),
+      );
+      checkPrivate(
+        'anonymous chat history denial cache policy',
+        await call('anonymous caller cannot read result', 'get', `${chats}/${id}`, 401),
+      );
     }
     stage = 'reopening the originating chat from history';
     const beforeReopen = turnRequests;
