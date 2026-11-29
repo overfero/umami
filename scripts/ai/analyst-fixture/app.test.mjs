@@ -185,6 +185,27 @@ test('Landlock fixture selects only the staged runtime and delegated cgroup', ()
   assert.equal(env.AI_PROVIDER_KEY, undefined);
 });
 
+test('platform-managed Landlock fixture starts both workers without Docker or cgroup settings', () => {
+  const env = fixtureEnv({
+    dir: '/fixture',
+    verifier: true,
+    verifierRuntime: '/stage',
+    verifierImage: 'wrong-image',
+    platformManaged: true,
+    built: true,
+    visualQueue: true,
+    inspect: true,
+    renderWorker: true,
+  });
+  assert.equal(env.AI_ANALYST_VERIFIER_LAUNCHER, 'landlock-platform');
+  assert.equal(env.AI_ANALYST_VERIFIER_RUNTIME, '/stage');
+  assert.equal(env.AI_ANALYST_VERIFIER_CGROUP, undefined);
+  assert.equal(env.AI_ANALYST_VERIFIER_IMAGE, undefined);
+  assert.equal(env.AI_ANALYST_RENDER_WORKER_ENABLED, 'true');
+  assert.equal(env.AI_ANALYST_INSPECTION_WORKER_ENABLED, 'true');
+  assert.equal(env.AI_PROVIDER_KEY, undefined);
+});
+
 test('systemTemp ignores $TMPDIR (e.g. repo scratch) and refuses discovery ancestors', () => {
   const saved = process.env.TMPDIR;
   process.env.TMPDIR = resolve('.');

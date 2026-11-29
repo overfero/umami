@@ -36,7 +36,7 @@ function unavailable() {
   return new Error('landlock_unavailable');
 }
 
-export function validateLandlockRuntime(runtime) {
+export function validateLandlockRuntime(runtime, { platformManaged = false } = {}) {
   try {
     if (process.platform !== 'linux' || process.arch !== 'x64' || !process.getuid())
       throw unavailable();
@@ -45,7 +45,7 @@ export function validateLandlockRuntime(runtime) {
     const stat = lstatSync(path);
     if (!stat.isFile() || !(stat.mode & 0o100)) throw unavailable();
     if (statfsSync('/dev/shm').type !== TMPFS) throw unavailable();
-    const check = spawnSync(path, ['--preflight'], {
+    const check = spawnSync(path, [platformManaged ? '--preflight-platform' : '--preflight'], {
       cwd: '/',
       env: HOST_ENV,
       stdio: 'ignore',
@@ -103,7 +103,14 @@ function prepareGroup(root) {
 // `command` is only for the standalone host proof. The application launcher supplies the fixed
 // worker path; never expose this helper or a cgroup path through a request/model input.
 export function startLandlock(stage, cgroupRoot, command, { seconds = 45 } = {}) {
-  const group = prepareGroup(cgroupRoot);
+  return start(stage, prepareGroup(cgroupRoot), command, seconds);
+}
+
+export function startPlatformLandlock(stage, command, { seconds = 45 } = {}) {
+  return start(stage, null, command, seconds);
+}
+
+function start(stage, group, command, seconds) {
   let scratch;
   let proc;
   try {
@@ -112,12 +119,19 @@ export function startLandlock(stage, cgroupRoot, command, { seconds = 45 } = {})
     chmodSync(scratch, 0o700);
     proc = spawn(
       join(stage, 'landlock-guard'),
-      [String(process.pid), group, scratch, join(stage, 'root'), String(seconds), ...command],
+      [
+        String(process.pid),
+        group ?? '--platform-managed',
+        scratch,
+        join(stage, 'root'),
+        String(seconds),
+        ...command,
+      ],
       { cwd: '/', env: HOST_ENV, stdio: ['pipe', 'pipe', 'pipe'], shell: false },
     );
   } catch (error) {
     if (scratch) rmSync(scratch, { recursive: true, force: true });
-    rmdirSync(group);
+    if (group) rmdirSync(group);
     throw error;
   }
   let result;
@@ -145,21 +159,28 @@ export function startLandlock(stage, cgroupRoot, command, { seconds = 45 } = {})
         try {
           if (graceful) await wait(1500);
           if (!result) proc.kill('SIGTERM');
-          // The guard reaps children and kills the cgroup even if the app disappears.
-          // Also fence processes independently after the guard cannot admit new tasks.
-          if (!(await wait(2200))) {
-            proc.kill('SIGKILL');
-            writeFileSync(join(group, 'cgroup.kill'), '1'); // unblock close if a worker kept stdio open
-            if (!(await wait(1000))) throw new Error();
+          if (!group) {
+            // The guard alone can prove adoption/reaping on this platform. Never kill it
+            // to force success or trust a signal, timeout or unexpected exit as confirmation.
+            const exit = await wait(3000);
+            if (!exit || ![0, 124, 125].includes(exit.code)) throw new Error();
+          } else {
+            // The guard reaps children and kills the cgroup even if the app disappears.
+            // Also fence processes independently after the guard cannot admit new tasks.
+            if (!(await wait(2200))) {
+              proc.kill('SIGKILL');
+              writeFileSync(join(group, 'cgroup.kill'), '1'); // unblock close if a worker kept stdio open
+              if (!(await wait(1000))) throw new Error();
+            }
+            // Repeat after the trusted guard has closed to fence a race with initial admission.
+            writeFileSync(join(group, 'cgroup.kill'), '1');
+            const deadline = performance.now() + 2000;
+            while (!/^populated 0$/m.test(field(group, 'cgroup.events'))) {
+              if (performance.now() >= deadline) throw new Error();
+              await sleep(20);
+            }
+            rmdirSync(group);
           }
-          // Repeat after the trusted guard has closed to fence a race with initial admission.
-          writeFileSync(join(group, 'cgroup.kill'), '1');
-          const deadline = performance.now() + 2000;
-          while (!/^populated 0$/m.test(field(group, 'cgroup.events'))) {
-            if (performance.now() >= deadline) throw new Error();
-            await sleep(20);
-          }
-          rmdirSync(group);
           rmSync(scratch, { recursive: true, force: true });
         } catch {
           throw new Error('worker_cleanup_failed');

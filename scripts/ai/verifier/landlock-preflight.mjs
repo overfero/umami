@@ -20,10 +20,15 @@ try {
     },
   );
   if (built.status !== 0) throw new Error('Cannot compile native guard');
-  const smoke = spawnSync(guard, ['--preflight'], { timeout: 3000, stdio: 'ignore' });
-  if (smoke.status !== 0) throw new Error('Landlock ABI >= 4 and seccomp enforcement required');
-  console.log('Landlock and seccomp primitive checks passed; not a worker or cgroup proof.');
-  if (process.argv[2] !== undefined) {
+  const platformManaged = process.argv[2] === '--platform-managed';
+  const smoke = spawnSync(guard, [platformManaged ? '--preflight-platform' : '--preflight'], {
+    timeout: 3000,
+    stdio: 'ignore',
+  });
+  if (smoke.status !== 0)
+    throw new Error('Landlock/seccomp or required platform process-control primitives unavailable');
+  console.log('Landlock primitive checks passed; not a worker or cleanup proof.');
+  if (process.argv[2] !== undefined && !platformManaged) {
     try {
       validateLandlockCgroup(process.argv[2]);
     } catch {

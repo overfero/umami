@@ -4,16 +4,23 @@ import { once } from 'node:events';
 import { lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
-import { createLandlockLauncher } from '../../../src/lib/analyst-verifier/launcher.mjs';
+import {
+  createLandlockLauncher,
+  createPlatformLandlockLauncher,
+} from '../../../src/lib/analyst-verifier/launcher.mjs';
 import {
   startLandlock,
+  startPlatformLandlock,
   validateLandlockCgroup,
   validateLandlockRuntime,
 } from '../../../src/lib/analyst-verifier/landlock.mjs';
 import { createVerifierPort } from '../../../src/lib/analyst-verifier/port.mjs';
 
-const stage = validateLandlockRuntime(process.argv[2]);
-const cgroup = validateLandlockCgroup(process.argv[3] ?? process.env.UMAMI_LANDLOCK_CGROUP);
+const platformManaged = process.argv[3] === '--platform-managed';
+const stage = validateLandlockRuntime(process.argv[2], { platformManaged });
+const cgroup = platformManaged
+  ? null
+  : validateLandlockCgroup(process.argv[3] ?? process.env.UMAMI_LANDLOCK_CGROUP);
 const scratch = mkdtempSync('/tmp/umami-landlock-proof-');
 const canary = join(scratch, 'synthetic-secret');
 writeFileSync(canary, 'synthetic file canary');
@@ -90,15 +97,21 @@ try {
         process.stdout.write('ready '+process.pid+' '+child.pid+'\\n');
         setInterval(()=>{},1000);
       })().catch(()=>process.exit(1));`;
-    const job = startLandlock(stage, cgroup, ['-e', code], { seconds: expire ? 5 : 45 });
+    const options = { seconds: expire ? 5 : 45 };
+    const job = platformManaged
+      ? startPlatformLandlock(stage, ['-e', code], options)
+      : startLandlock(stage, cgroup, ['-e', code], options);
     try {
       const pids = await ready(job);
       const read = file => readFileSync(join(job.group, file), 'utf8').trim();
-      assert.equal(read('memory.max'), '1073741824');
-      assert.equal(read('memory.swap.max'), '0');
-      assert.equal(read('pids.max'), '256');
-      assert.equal(read('cpu.max'), '200000 100000');
-      assert.ok(pids.every(pid => read('cgroup.procs').split('\n').includes(String(pid))));
+      if (platformManaged) assert.equal(job.group, null);
+      else {
+        assert.equal(read('memory.max'), '1073741824');
+        assert.equal(read('memory.swap.max'), '0');
+        assert.equal(read('pids.max'), '256');
+        assert.equal(read('cpu.max'), '200000 100000');
+        assert.ok(pids.every(pid => read('cgroup.procs').split('\n').includes(String(pid))));
+      }
       if (expire) {
         let timer;
         try {
@@ -112,19 +125,40 @@ try {
         } finally {
           clearTimeout(timer);
         }
-        assert.match(read('cgroup.events'), /^populated 0$/m);
+        if (!platformManaged) assert.match(read('cgroup.events'), /^populated 0$/m);
       }
       await job.cleanup();
       for (const pid of pids) assert.throws(() => lstatSync(`/proc/${pid}`), { code: 'ENOENT' });
-      for (const path of [job.group, job.scratch])
+      for (const path of [job.group, job.scratch].filter(Boolean))
         assert.throws(() => lstatSync(path), { code: 'ENOENT' });
     } finally {
       await job.cleanup();
     }
   }
+  if (platformManaged) {
+    // This worker never forks. Killing its guard interrupts the cleanup proof, even
+    // though the worker itself exits via parent-death SIGKILL. Do not claim success.
+    const job = startPlatformLandlock(
+      stage,
+      ['-e', "process.stdout.write('running\\n'); setInterval(()=>{},1000)"],
+      { seconds: 8 },
+    );
+    try {
+      const [data] = await once(job.proc.stdout, 'data', { signal: AbortSignal.timeout(5000) });
+      assert.equal(data.toString(), 'running\n');
+      job.proc.kill('SIGKILL');
+      assert.equal((await job.closed).signal, 'SIGKILL');
+      await assert.rejects(job.cleanup(), { message: 'worker_cleanup_failed' });
+      assert.ok(lstatSync(job.scratch).isDirectory());
+    } finally {
+      // Only this no-fork synthetic worker, after the guard and stdio have closed.
+      await job.cleanup().catch(() => undefined);
+      if (job.proc.signalCode === 'SIGKILL') rmSync(job.scratch, { force: true, recursive: true });
+    }
+  }
   assert.equal(connections, 0);
   console.log(
-    'Landlock canaries passed: read/write restrictions, denied signal/loopback, cgroup limits, detached-child cancellation and expiry. PIDs remain visible.',
+    `Landlock canaries passed: read/write restrictions, denied signal/loopback, detached-child cancellation and expiry. ${platformManaged ? 'No per-render cgroup quotas.' : 'Verified per-render cgroup limits.'} PIDs remain visible.`,
   );
 
   const scope = {
@@ -140,7 +174,9 @@ try {
   }));
   const port = createVerifierPort({
     enabled: true,
-    launcher: createLandlockLauncher({ runtime: stage, cgroup }),
+    launcher: platformManaged
+      ? createPlatformLandlockLauncher({ runtime: stage })
+      : createLandlockLauncher({ runtime: stage, cgroup }),
     authorize: async () => true,
     prepare: async (_, widgets) =>
       widgets.map(w => ({

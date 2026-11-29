@@ -29,6 +29,7 @@ import {
   createBubblewrapLauncher,
   createDockerLauncher,
   createLandlockLauncher,
+  createPlatformLandlockLauncher,
   isRestrictedLauncher,
 } from '@/lib/analyst-verifier/launcher.mjs';
 import { getUserTask } from './task';
@@ -273,14 +274,18 @@ export function verifierLauncher() {
   // Trusted bootstrap only. Explicit native modes never reuse another backend's registration.
   const mode = process.env.AI_ANALYST_VERIFIER_LAUNCHER;
   const registered = isolatedLauncher();
-  if (mode === 'bubblewrap' || mode === 'landlock') {
+  if (mode === 'bubblewrap' || mode === 'landlock' || mode === 'landlock-platform') {
+    const cgroup = process.env.AI_ANALYST_VERIFIER_CGROUP;
+    if (mode === 'landlock-platform' && cgroup !== undefined) return null;
     if (registered) return isRestrictedLauncher(registered, mode) ? registered : null;
     const runtime = process.env.AI_ANALYST_VERIFIER_RUNTIME;
     try {
       registerIsolatedLauncher(
         mode === 'landlock'
-          ? createLandlockLauncher({ runtime, cgroup: process.env.AI_ANALYST_VERIFIER_CGROUP })
-          : createBubblewrapLauncher({ runtime }),
+          ? createLandlockLauncher({ runtime, cgroup })
+          : mode === 'landlock-platform'
+            ? createPlatformLandlockLauncher({ runtime })
+            : createBubblewrapLauncher({ runtime }),
       );
     } catch {
       // No host paths/secrets in request results. Operators run the documented preflight.

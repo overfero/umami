@@ -10,6 +10,7 @@ import { startBubblewrap, validateBubblewrapRuntime, WORKER } from './bubblewrap
 import {
   LANDLOCK_WORKER,
   startLandlock,
+  startPlatformLandlock,
   validateLandlockCgroup,
   validateLandlockRuntime,
 } from './landlock.mjs';
@@ -172,6 +173,27 @@ export function createLandlockLauncher({ runtime, cgroup } = {}) {
   const stage = validateLandlockRuntime(runtime);
   const root = validateLandlockCgroup(cgroup);
   return nativeLauncher('landlock', () => startLandlock(stage, root, [LANDLOCK_WORKER]));
+}
+
+/** @param {{ runtime?: string }} [options] */
+export function createPlatformLandlockLauncher({ runtime } = {}) {
+  const stage = validateLandlockRuntime(runtime, { platformManaged: true });
+  let fenced = false;
+  return nativeLauncher('landlock-platform', () => {
+    if (fenced) throw new Error('worker_cleanup_failed');
+    const job = startPlatformLandlock(stage, [LANDLOCK_WORKER]);
+    return {
+      proc: job.proc,
+      async cleanup(options) {
+        try {
+          await job.cleanup(options);
+        } catch (error) {
+          if (error.message === 'worker_cleanup_failed') fenced = true;
+          throw error;
+        }
+      },
+    };
+  });
 }
 
 function nativeLauncher(kind, start) {

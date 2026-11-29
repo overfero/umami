@@ -202,6 +202,7 @@ export function fixtureEnv({
   verifierImage = undefined,
   verifierRuntime = undefined,
   verifierCgroup = undefined,
+  platformManaged = false,
   visualQueue = false,
   renderWorker = false,
   inspect = false,
@@ -238,7 +239,11 @@ export function fixtureEnv({
           AI_ANALYST_VERIFIER_ENABLED: 'true',
           ...(verifierRuntime
             ? {
-                AI_ANALYST_VERIFIER_LAUNCHER: verifierCgroup ? 'landlock' : 'bubblewrap',
+                AI_ANALYST_VERIFIER_LAUNCHER: platformManaged
+                  ? 'landlock-platform'
+                  : verifierCgroup
+                    ? 'landlock'
+                    : 'bubblewrap',
                 AI_ANALYST_VERIFIER_RUNTIME: verifierRuntime,
                 ...(verifierCgroup ? { AI_ANALYST_VERIFIER_CGROUP: verifierCgroup } : {}),
               }
@@ -262,10 +267,15 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const bubblewrapRuntime = process.env.ANALYST_FIXTURE_BUBBLEWRAP_RUNTIME;
   const landlockRuntime = process.env.ANALYST_FIXTURE_LANDLOCK_RUNTIME;
   const landlockCgroup = process.env.ANALYST_FIXTURE_LANDLOCK_CGROUP;
+  const platformRuntime = process.env.ANALYST_FIXTURE_LANDLOCK_PLATFORM_RUNTIME;
+  const platformManaged = platformRuntime !== undefined;
   const landlock = landlockRuntime !== undefined;
-  if ((landlock && bubblewrapRuntime !== undefined) || (!landlock && landlockCgroup !== undefined))
+  if (
+    [platformManaged, landlock, bubblewrapRuntime !== undefined].filter(Boolean).length > 1 ||
+    (!landlock && landlockCgroup !== undefined)
+  )
     throw new Error('Select exactly one Docker-free verifier backend');
-  const dockerFree = landlock || bubblewrapRuntime !== undefined;
+  const dockerFree = landlock || platformManaged || bubblewrapRuntime !== undefined;
   if (dockerFree && (!visualQueue || !inspect))
     throw new Error('The Docker-free fixture requires the built visual queue and inspection');
   if (inspect && !visualQueue) throw new Error('The inspection fixture requires the visual queue');
@@ -274,11 +284,14 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const piRoot = process.env.AI_PI_ROOT;
   if (!piRoot && !flagsOff)
     throw new Error('AI_PI_ROOT (pinned Pi install) required for the offline turn');
-  const verifierRuntime = landlock
-    ? validateLandlockRuntime(landlockRuntime)
-    : dockerFree
-      ? validateBubblewrapRuntime(bubblewrapRuntime)
-      : undefined;
+  const verifierRuntime =
+    landlock || platformManaged
+      ? validateLandlockRuntime(platformManaged ? platformRuntime : landlockRuntime, {
+          platformManaged,
+        })
+      : dockerFree
+        ? validateBubblewrapRuntime(bubblewrapRuntime)
+        : undefined;
   const verifierCgroup = landlock ? validateLandlockCgroup(landlockCgroup) : undefined;
   const schemaOnly = process.env.ANALYST_FIXTURE_SCHEMA_ONLY === '1';
   const verifier =
@@ -345,6 +358,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         verifierImage,
         verifierRuntime,
         verifierCgroup,
+        platformManaged,
         built,
         databaseUrl,
         visualQueue,
@@ -430,7 +444,11 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
             databaseUrl,
             restartWithWorker,
             dockerFree,
-            backend: landlock ? 'Landlock' : 'Bubblewrap',
+            backend: platformManaged
+              ? 'Landlock platform-managed'
+              : landlock
+                ? 'Landlock'
+                : 'Bubblewrap',
             inspect,
           });
           // Database fault injection below needs exclusive ownership of claims in this namespace.

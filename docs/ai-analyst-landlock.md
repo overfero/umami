@@ -1,5 +1,7 @@
 # Docker-free verifier on Linux without new namespaces
 
+This is the strict per-render cgroup lane. The separate [platform-managed opt-in](ai-analyst-landlock-platform.md) is for approved sandboxes where the platform owns aggregate resource limits.
+
 `AI_ANALYST_VERIFIER_LAUNCHER=landlock` is an explicit, fail-closed alternative to [Bubblewrap](ai-analyst-docker-free.md). It needs no Docker, new namespaces, setuid, or privileged worker. It uses the same worker, private stdio canvas, render receipt, image limits, authorization checks and independent inspection/notification stages. The app does not configure host security or choose a fallback.
 
 ## What this backend proves (and does not)

@@ -47,15 +47,18 @@ typedef char require_native_word_size[(sizeof(long) == 8) ? 1 : -1];
 // Deliberately allowlist. In particular no socket/connect/bind,
 // namespace changes, pidfd/ptrace/process_vm/kill, keyring, io_uring, file metadata mutations,
 // SysV/POSIX IPC, mount APIs or input device access. AF_UNIX socketpair is unnamed and private.
-static int seccomp_policy(void) {
+static int seccomp_policy(int platform) {
     const unsigned ns = CLONE_NEWCGROUP | CLONE_NEWIPC | CLONE_NEWNET | CLONE_NEWNS |
                         CLONE_NEWPID | CLONE_NEWUSER | CLONE_NEWUTS | CLONE_PTRACE | CLONE_PARENT;
     struct sock_filter filter[] = {
         LOAD(arch), EQ(AUDIT_ARCH_X86_64, 1, 0), RET(SECCOMP_RET_KILL_PROCESS),
         LOAD(nr), BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x40000000U, 0, 1), RET(ERRNO(ENOSYS)),
         EQ(SYS_clone3, 0, 1), RET(ERRNO(ENOSYS)), // glibc falls back to filtered clone
-        EQ(SYS_clone, 0, 4), LOAD(args[0]),
-        BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, ns, 0, 1), RET(ERRNO(EPERM)), RET(SECCOMP_RET_ALLOW),
+        EQ(SYS_clone, 0, 8), LOAD(args[0]),
+        BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, ns, 0, platform ? 1 : 5), RET(ERRNO(EPERM)),
+        // A clone exit signal targets its parent, even when kill()/tgkill() are denied.
+        BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0xff), EQ(0, 2, 0), EQ(SIGCHLD, 1, 0),
+        RET(ERRNO(EPERM)), RET(SECCOMP_RET_ALLOW),
         EQ(SYS_socketpair, 0, 4), LOAD(args[0]), EQ(AF_UNIX, 1, 0), RET(ERRNO(EPERM)), RET(SECCOMP_RET_ALLOW),
         // Self only. Hard limits cannot be raised under the zeroed capabilities.
         EQ(SYS_prlimit64, 0, 4), LOAD(args[0]), EQ(0, 1, 0), RET(ERRNO(EPERM)), RET(SECCOMP_RET_ALLOW),
@@ -182,6 +185,60 @@ static int cleanup_group(int killfd, int life) {
     return -1;
 }
 
+// The guard is single-threaded, so this is its entire direct-child set, including
+// adopted orphans. A listed child cannot have its PID recycled until we reap it.
+static int owned_children(void) {
+    char path[96];
+    snprintf(path, sizeof(path), "/proc/self/task/%ld/children", (long)getpid());
+    return open(path, O_RDONLY | O_CLOEXEC);
+}
+
+static void kill_owned_children(void) {
+    int fd = owned_children();
+    if (fd < 0) return;
+    char list[8192];
+    ssize_t len = read(fd, list, sizeof(list) - 1);
+    close(fd);
+    if (len <= 0) return;
+    list[len] = 0;
+    // The tail may be truncated. Never signal a partially read PID.
+    for (char *p = list, *end; *p; p = end + 1) {
+        long pid = strtol(p, &end, 10);
+        if (pid <= 1 || *end != ' ') break;
+        int life = syscall(SYS_pidfd_open, pid, 0);
+        if (life >= 0) {
+            syscall(SYS_pidfd_send_signal, life, SIGKILL, NULL, 0);
+            close(life);
+        }
+    }
+}
+
+static int arm(int seconds);
+
+static int cleanup_platform(int life) {
+    if (life >= 0) syscall(SYS_pidfd_send_signal, life, SIGKILL, NULL, 0);
+    int budget = arm(2);
+    if (budget < 0) return -1;
+    struct pollfd timer = { .fd = budget, .events = POLLIN };
+    int clean = 0;
+    const int wait_all_linux = 0x40000000; // Linux wait.h: include non-SIGCHLD clone children
+    do {
+        pid_t reaped;
+        // Bound work per pass so continuous creation cannot postpone the deadline check.
+        for (int i = 0; i < 256; ++i) {
+            reaped = waitpid(-1, NULL, WNOHANG | wait_all_linux);
+            if (reaped < 0 && errno == ECHILD) { clean = 1; break; }
+            if (reaped <= 0) break;
+        }
+        if (clean) break;
+        // Exits during enumeration can make the proc snapshot incomplete. Repeat; only
+        // waitpid(ECHILD), not an empty proc read, proves the owned tree is gone.
+        kill_owned_children();
+    } while (poll(&timer, 1, 20) == 0);
+    close(budget);
+    return clean ? 0 : -1;
+}
+
 static int arm(int seconds) {
     int fd = timerfd_create(CLOCK_BOOTTIME, TFD_CLOEXEC);
     struct itimerspec expiry = { .it_value = { .tv_sec = seconds } };
@@ -200,7 +257,7 @@ static int drop_caps(void) {
            syscall(SYS_capset, &header, &data);
 }
 
-static int worker(int parent, const char *stage, const char *scratch, char **argv) {
+static int worker(int parent, const char *stage, const char *scratch, int platform, char **argv) {
     char node[4096], browser[4096], libs[4096], fonts[4096], conf[4096], browsers[4096];
     // The stager creates a fixed canonical browser entry with no symlinks.
     if (strlen(stage) >= 3500) return -1;
@@ -220,7 +277,7 @@ static int worker(int parent, const char *stage, const char *scratch, char **arg
         setenv("PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS", "1", 1) || setenv("LANG", "C.UTF-8", 1) ||
         limit(RLIMIT_CORE, 0) || limit(RLIMIT_FSIZE, 64 * 1024 * 1024) || limit(RLIMIT_NOFILE, 1024) ||
         prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || drop_caps() || filesystem(stage, scratch, node, browser) ||
-        seccomp_policy()) return -1;
+        seccomp_policy(platform)) return -1;
     argv[0] = node; // caller passes a writable argv vector with one reserved element
     execv(node, argv);
     return -1;
@@ -228,11 +285,19 @@ static int worker(int parent, const char *stage, const char *scratch, char **arg
 
 int main(int argc, char **argv) {
     if (getuid() == 0 || getuid() != geteuid() || getgid() != getegid() || abi() < 4) return 125;
-    if (argc == 2 && !strcmp(argv[1], "--preflight")) {
+    if (argc == 2 && (!strcmp(argv[1], "--preflight") || !strcmp(argv[1], "--preflight-platform"))) {
+        int platform = !strcmp(argv[1], "--preflight-platform");
+        if (platform) {
+            int children = owned_children();
+            int life = syscall(SYS_pidfd_open, getpid(), 0);
+            if (children < 0 || life < 0 || syscall(SYS_pidfd_send_signal, life, 0, NULL, 0)) return 125;
+            close(children);
+            close(life);
+        }
         const struct { uint64_t fs, net; } rights = { (1ULL << 15) - 1, 3 };
         int rules = syscall(SYS_landlock_create_ruleset, &rights, sizeof(rights), 0);
         if (rules < 0 || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
-            syscall(SYS_landlock_restrict_self, rules, 0) || close(rules) || seccomp_policy()) return 125;
+            syscall(SYS_landlock_restrict_self, rules, 0) || close(rules) || seccomp_policy(platform)) return 125;
         if (socket(AF_INET, SOCK_STREAM, 0) != -1 || errno != EPERM) return 125;
         if (kill(getpid(), 0) != -1 || errno != EPERM) return 125;
         return open("/proc/self/status", O_RDONLY) == -1 && errno == EACCES ? 0 : 125;
@@ -240,40 +305,52 @@ int main(int argc, char **argv) {
     if (argc < 7) return 125;
     int app = atoi(argv[1]), seconds = atoi(argv[5]);
     char *group = argv[2], *scratch = argv[3], *stage = argv[4];
+    int platform = !strcmp(group, "--platform-managed");
     struct statfs cg, tmp;
     struct sigaction action = { .sa_handler = stop };
     sigemptyset(&action.sa_mask);
     if (app <= 1 || seconds < 1 || seconds > 45 || getppid() != app ||
         sigaction(SIGTERM, &action, NULL) || sigaction(SIGINT, &action, NULL) ||
         prctl(PR_SET_PDEATHSIG, SIGTERM) || getppid() != app || prctl(PR_SET_CHILD_SUBREAPER, 1) ||
-        setsid() == -1 || statfs(group, &cg) || cg.f_type != CGROUP2_SUPER_MAGIC ||
+        setsid() == -1 || (!platform && (statfs(group, &cg) || cg.f_type != CGROUP2_SUPER_MAGIC)) ||
         statfs(scratch, &tmp) || tmp.f_type != TMPFS_MAGIC) return 125;
     // Guard control/cgroup fds must never be acquired via /proc/<pid>/fd by a same-UID child.
     if (prctl(PR_SET_DUMPABLE, 0) || syscall(SYS_close_range, 3U, ~0U, 0)) return 125;
-    int dir = open(group, O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    int move = openat(dir, "cgroup.procs", O_WRONLY | O_CLOEXEC);
-    int killfd = openat(dir, "cgroup.kill", O_WRONLY | O_CLOEXEC);
+    int move = -1, killfd = -1;
+    if (platform) {
+        int children = owned_children();
+        if (children < 0) return 125;
+        close(children);
+    } else {
+        int dir = open(group, O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (dir < 0) return 125;
+        move = openat(dir, "cgroup.procs", O_WRONLY | O_CLOEXEC);
+        killfd = openat(dir, "cgroup.kill", O_WRONLY | O_CLOEXEC);
+        close(dir);
+        if (move < 0 || killfd < 0) return 125;
+    }
     int deadline_fd = arm(seconds), ready[2];
-    if (dir < 0 || move < 0 || killfd < 0 || deadline_fd < 0 || pipe2(ready, O_CLOEXEC) || stopping) return 125;
+    if (deadline_fd < 0 || pipe2(ready, O_CLOEXEC) || stopping) return 125;
     pid_t parent = getpid(), child = fork();
     if (child == 0) {
         close(ready[1]);
         char go;
-        if (read(ready[0], &go, 1) == 1 && go == 'y') worker(parent, stage, scratch, &argv[5]);
+        if (read(ready[0], &go, 1) == 1 && go == 'y') worker(parent, stage, scratch, platform, &argv[5]);
         _exit(125);
     }
     close(ready[0]);
     char pid[32];
     snprintf(pid, sizeof(pid), "%d", child);
-    // Never execute the worker before it's charged to the per-job cgroup.
+    // Require a stable child identity before release; strict mode also charges it first.
     int life = child > 0 ? syscall(SYS_pidfd_open, child, 0) : -1;
-    if (life < 0 || write_control(move, pid) || stopping || write_control(ready[1], "y")) {
-        close(ready[1]); // a child not yet moved sees EOF and cannot execute
-        cleanup_group(killfd, life);
+    if (life < 0 || (!platform && write_control(move, pid)) || stopping || write_control(ready[1], "y")) {
+        close(ready[1]); // a child not yet admitted sees EOF and cannot execute
+        if (platform && cleanup_platform(life)) return 126;
+        if (!platform) cleanup_group(killfd, life);
         return 125;
     }
     close(ready[1]);
-    close(move);
+    if (move >= 0) close(move);
     int status = 0, done = 0;
     struct pollfd timer = { .fd = deadline_fd, .events = POLLIN };
     while (!stopping) {
@@ -281,6 +358,13 @@ int main(int argc, char **argv) {
         if (waited == child) { done = 1; break; }
         if (waited < 0 && errno != EINTR) break;
         if (poll(&timer, 1, 30) > 0) break;
+    }
+    if (platform) {
+        // Only this trusted process assigns 126 (unconfirmed cleanup). The worker's
+        // raw status must never masquerade as the guard's cleanup verdict.
+        if (cleanup_platform(life)) return 126;
+        if (!done) return 124;
+        return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 125;
     }
     if (cleanup_group(killfd, life)) return 125;
     return done && WIFEXITED(status) ? WEXITSTATUS(status) : 124;
