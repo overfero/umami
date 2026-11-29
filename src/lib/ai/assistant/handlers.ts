@@ -76,12 +76,15 @@ export async function createChat(request: Request, _context: Context): Promise<R
 }
 export async function getChat(request: Request, context: Context): Promise<Response> {
   const result = await owned(request, context);
-  if (result.response) return result.response;
-  return json({
-    ...summary(result.chat),
-    messages: result.chat.messages.map(message => message.content),
-    ...(isAnalystRenderQueueEnabled() ? { visualJobsEnabled: true } : {}),
-  });
+  const response =
+    result.response ??
+    json({
+      ...summary(result.chat),
+      messages: result.chat.messages.map(message => message.content),
+      ...(isAnalystRenderQueueEnabled() ? { visualJobsEnabled: true } : {}),
+    });
+  response.headers.set('Cache-Control', 'private, no-store');
+  return response;
 }
 
 export async function getVisualJobs(request: Request, context: Context): Promise<Response> {

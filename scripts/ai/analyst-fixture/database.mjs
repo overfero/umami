@@ -59,8 +59,13 @@ export function provisionFixtureDatabase(root, nonce, { schemaOnly = false } = {
       },
     );
     if (schemaOnly) {
-      // Mirror only the synthetic admin seed normally inserted by migration 01.
+      // `db push` cannot represent the singleton CHECKs or supply the config seed. Mirror
+      // just those invariants so the existing concurrency suite still exercises them.
       query(`set search_path to ${schema};
+        alter table analyst_render_config
+          add check (id = 1), add check (max_active between 1 and 8);
+        insert into analyst_render_config (id) values (1);
+        -- Synthetic admin normally inserted by migration 01.
         insert into "user" (user_id, username, role, password) values (
           '41e2b680-648e-4b09-bcd7-3e2b10c06264', 'admin', 'admin',
           '$2b$10$BUli0c.muyCW1ErNJc3jL.vFRFtFJWrT8/GcR4A.sUdCznaXiqFXa'

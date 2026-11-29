@@ -102,6 +102,11 @@ model AnalystRenderJob {
   deadlineAt        DateTime  @map("deadline_at") @db.Timestamptz(6)
   retainUntil       DateTime  @map("retain_until") @db.Timestamptz(6)
   artifactUntil     DateTime? @map("artifact_until") @db.Timestamptz(6)
+  inspectionToken   String?   @map("inspection_token") @db.Uuid
+  inspectionUntil   DateTime? @map("inspection_until") @db.Timestamptz(6)
+  inspectionAttempts Int      @default(0) @map("inspection_attempts")
+  inspectionDispatched Boolean @default(false) @map("inspection_dispatched")
+  inspectionResult  Json?     @map("inspection_result")
   receipt           Json?
   pixels            Bytes?
 
@@ -114,6 +119,22 @@ model AnalystRenderJob {
   @@index([taskId])
   @@index([retainUntil])
   @@map("analyst_render_job")
+}
+
+model AnalystRenderConfig {
+  id        Int @id
+  maxActive Int @default(2) @map("max_active")
+
+  @@map("analyst_render_config")
+}
+
+model AnalystRenderSlot {
+  jobId      String   @id @map("job_id") @db.Uuid
+  userId     String   @unique @map("user_id") @db.Uuid
+  leaseToken String   @map("lease_token") @db.Uuid
+  leaseUntil DateTime @map("lease_until") @db.Timestamptz(6)
+
+  @@map("analyst_render_slot")
 }
 
 model AiChatMessage {

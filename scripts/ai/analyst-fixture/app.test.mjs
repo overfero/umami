@@ -45,7 +45,9 @@ function fakeCheckout() {
     cpSync(resolve(entry), join(dir, entry));
   for (const entry of ['prisma', 'scripts/ai/analyst-fixture'])
     cpSync(resolve(entry), join(dir, entry), { recursive: true });
-  mkdirSync(join(dir, 'src'));
+  const queue = 'src/lib/ai/assistant/analyst/render-queue';
+  mkdirSync(join(dir, queue), { recursive: true });
+  cpSync(resolve(queue, 'offline-vision.mjs'), join(dir, queue, 'offline-vision.mjs'));
   mkdirSync(join(dir, 'public'));
   for (const name of CANARY) {
     writeFileSync(join(dir, name), `${KEY}=leaked\nAI_PROVIDER_KEY=sk-canary\n`);
@@ -134,11 +136,33 @@ test('Bubblewrap fixture forwards only its explicit runtime, never a Docker imag
     verifier: true,
     verifierImage: 'wrong-image',
     verifierRuntime: '/operator/isolated-runtime',
+    built: true,
+    visualQueue: true,
+    inspect: true,
   });
+  assert.equal(env.AI_ANALYST_RENDER_WORKER_ENABLED, undefined);
+  assert.equal(env.AI_ANALYST_INSPECTION_WORKER_ENABLED, undefined);
   assert.equal(env.AI_ANALYST_VERIFIER_ENABLED, 'true');
   assert.equal(env.AI_ANALYST_VERIFIER_LAUNCHER, 'bubblewrap');
   assert.equal(env.AI_ANALYST_VERIFIER_RUNTIME, '/operator/isolated-runtime');
   assert.equal(env.AI_ANALYST_VERIFIER_IMAGE, undefined);
+});
+
+test('Bubblewrap restart enables both independent workers without live provider settings', () => {
+  const env = fixtureEnv({
+    dir: '/fixture',
+    verifier: true,
+    verifierRuntime: '/operator/isolated-runtime',
+    built: true,
+    visualQueue: true,
+    inspect: true,
+    renderWorker: true,
+  });
+  assert.equal(env.AI_ANALYST_RENDER_WORKER_ENABLED, 'true');
+  assert.equal(env.AI_ANALYST_INSPECTION_WORKER_ENABLED, 'true');
+  assert.equal(env.AI_OFFLINE_FIXTURE, 'analyst-synthetic-v1');
+  for (const key of ['AI_ENABLED', 'AI_PROVIDER_KEY', 'AI_IMAGE_PREFLIGHT_PATH'])
+    assert.equal(env[key], undefined);
 });
 
 test('systemTemp ignores $TMPDIR (e.g. repo scratch) and refuses discovery ancestors', () => {
@@ -201,6 +225,7 @@ test('launcher receipt binds root, nonce hash, provider hash and BUILD_ID; never
     assert.equal(receipt.root, realpathSync(project));
     assert.equal(receipt.buildId, 'build-1');
     assert.match(receipt.providerSha256, /^[0-9a-f]{64}$/);
+    assert.match(receipt.visionSha256, /^[a-f0-9]{64}$/);
     assert.ok(Date.now() - receipt.issuedAt < 60_000);
   } finally {
     rmSync(project, { recursive: true, force: true });

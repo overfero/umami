@@ -1,4 +1,4 @@
-# Docker-free Linux Analyst verifier (Ticket 04 launcher slice)
+# Docker-free Linux Analyst visual verification (Ticket 04)
 
 `bubblewrap` is an explicit, server-only launcher selection. It runs the existing verifier worker and PNG protocol; it does not enable vision, change authority checks, or turn `screenshot-ready` into inspection. Docker remains a separate, optional selection. Bubblewrap failure has no Docker, plain Chromium, setuid, or privileged fallback.
 
@@ -48,7 +48,7 @@ export AI_PI_ROOT="$(realpath scripts/ai/install/node_modules/@earendil-works/pi
 pnpm exec playwright install chromium
 pnpm exec prisma generate
 node --test scripts/ai/verifier/bubblewrap.test.mjs \
-  scripts/ai/analyst-fixture/offline-provider.test.mjs
+  scripts/ai/verifier/offline-vision.test.mjs scripts/ai/analyst-fixture/offline-provider.test.mjs
 node --test --test-name-pattern='Bubblewrap fixture' scripts/ai/analyst-fixture/app.test.mjs
 
 # This block owns only its new PGDATA; it stops that cluster, never an existing listener.
@@ -76,7 +76,7 @@ node --test --test-name-pattern='Bubblewrap fixture' scripts/ai/analyst-fixture/
     -v ON_ERROR_STOP=1 -c "create table public.ai_synthetic_owner (owner text);
     insert into public.ai_synthetic_owner values ('umami-ai-synthetic-r3');"
   ANALYST_FIXTURE_BUILT=1 ANALYST_FIXTURE_VISUAL_QUEUE=1 ANALYST_FIXTURE_PORT=3341 \
-    ANALYST_FIXTURE_BUBBLEWRAP_RUNTIME="$work/runtime" ANALYST_FIXTURE_SCHEMA_ONLY=1 \
+    ANALYST_FIXTURE_VISUAL_INSPECTION=1 ANALYST_FIXTURE_BUBBLEWRAP_RUNTIME="$work/runtime" ANALYST_FIXTURE_SCHEMA_ONLY=1 \
     ANALYST_FIXTURE_NODE_OPTIONS=--max-old-space-size=4096 \
     node scripts/ai/analyst-fixture/app.mjs
 )
@@ -84,9 +84,13 @@ node --test --test-name-pattern='Bubblewrap fixture' scripts/ai/analyst-fixture/
 rm -rf -- "$work"
 ```
 
-`ANALYST_FIXTURE_SCHEMA_ONLY=1` uses `prisma db push` **only** on the newly created, marker-owned nonce schema and seeds a synthetic admin. No migration history required; this does not qualify production migrations or their SQL-only checks/indexes. Omit that flag for the normal migration-based fixture pass on an empty disposable database. The Docker-free selection never probes the Docker CLI. This fixture exercises real Next chat → background queue → built full board → validated receipt/screenshots in both viewports, then checks revision invalidation and private polling. The fixture keeps diagnostics on failure and removes only owned data in normal cleanup. Keep the test listener on loopback; trust authentication is for the disposable host only.
+`ANALYST_FIXTURE_SCHEMA_ONLY=1` uses `prisma db push` **only** on the newly created, marker-owned nonce schema, seeds the synthetic admin and slot configuration, and adds the two slot-config checks needed by the concurrency suite. It does not qualify production migrations or other SQL-only constraints/indexes. Omit the flag for the normal migration-based fixture pass on another empty disposable database. Keep trust authentication on loopback on the disposable host only.
 
-**Integrated acceptance remains pending.** With Tickets 02 and 03 integrated, adapt/run the fixture against the resulting inspection/chat and slot interfaces: observe the scope/claim cap while overlapping users' jobs (including same-user contention), wait for inspection of *all* bounded PNGs under the existing image release policy, and verify one persisted result in the original chat after closing it. Also verify revocation/staleness prevents both disclosure and publication. Keep synthetic-provider plumbing and real-provider proof distinct; do not bypass image or source gates. The current fixture purposely expects screenshot-ready, not an inspection or notification, and a namespace, synthetic canvas, or screenshot-ready pass is not full Ticket 04 acceptance.
+The Docker-free lane requires inspection and never probes the Docker CLI. It submits a normal saved 12-widget board from chat with the workers off, closes the tab, and restarts with both independent workers. The fixture-controlled provider requires fresh fixture/DB/build gates, every PNG hash, both viewport starts and exactly `w1`–`w12` on every panel; it makes no network call. The browser driver waits for settlement with the tab closed, verifies exactly one persisted result in the originating chat and none in the unrelated chat, denies foreign/anonymous reads, reopens without replay, verifies complete settled observations and cleared raw pixels, then checks revision invalidation.
+
+The launcher stops the app and runs `src/lib/ai/assistant/analyst/render-queue/queue.integration.test.ts` in the **same owned PostgreSQL schema before cleanup**. It checks overlapping multi-process claims, configurable global capacity and one per user, cleanup/deletion fences, and independent inspection and revocation behavior. The browser path uses one real Bubblewrap render worker, not a multi-browser load test. The concurrency suite's fake Docker CLI in one cleanup regression does not require Docker. On success expect both `Ticket 04: real Bubblewrap render` and `Ticket 04: same-schema PostgreSQL concurrency and inspection regression suite passed`.
+
+A preflight or a synthetic canvas pass is not integrated acceptance; the entire supported-host run is required. The controlled provider exercises the inspection contract and persistence, not screenshot quality or live-provider qualification. Do not bypass image or source gates.
 
 ## Long-lived server and rollback
 
@@ -99,6 +103,8 @@ AI_ANALYST_VERIFIER_LAUNCHER=bubblewrap
 AI_ANALYST_VERIFIER_RUNTIME=/absolute/operator-owned/staged-runtime
 AI_ANALYST_RENDER_QUEUE_ENABLED=true
 AI_ANALYST_RENDER_WORKER_ENABLED=true
+# Optional; requires the operator-attested image preflight and configured gateway:
+AI_ANALYST_INSPECTION_WORKER_ENABLED=true
 ```
 
 These are server runtime settings, not `NEXT_PUBLIC_*` values. The stage is external even for standalone deployment; do not broaden Next output tracing or ship worker dependencies in application routes. Standalone must carry its corresponding `.next/static` and public assets as usual; the source build recipe above uses `next start`. Stop admission/disable the worker flags and restart to roll back; do not change to an unisolated launcher. Switching intentionally to the optional Docker deployment is an operator action, never a fallback. See the queue runbook for retention and safe rollback. Nothing here authorizes a live deploy or live provider call.

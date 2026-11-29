@@ -1,13 +1,24 @@
+import { performance } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isAnalystRenderQueueEnabled, isAnalystVerifierEnabled } from '@/lib/analyst/flags';
 import { restrictedVerifier, verifierLauncher } from '../deps';
 import { currentRenderTarget } from './authority';
-import { claimRender, finishRender, ownsLease, type RenderLease } from './store';
+import {
+  claimRender,
+  finishRender,
+  ownsLease,
+  remainingRenderLeaseMs,
+  type RenderLease,
+} from './store';
 
 export async function runQueuedRender(job: RenderLease, shutdown: AbortSignal) {
-  // Fixed hard attempt limit leaves time for the restricted launcher's cleanup before recovery.
-  const remaining = Math.max(0, Math.min(90_000, job.leaseUntil.getTime() - Date.now() - 25_000));
-  if (!remaining || shutdown.aborted) return;
+  if (shutdown.aborted) return;
+  const started = performance.now();
+  const leaseMs = (await remainingRenderLeaseMs(job)) - (performance.now() - started);
+  // Leave room for the container's independent 45s lifetime even if Docker cleanup fails.
+  // Subtract time spent reading the DB conservatively; replica wall clocks need not agree.
+  const remaining = Math.floor(Math.min(90_000, leaseMs - 50_000));
+  if (remaining <= 0 || shutdown.aborted) return;
   const signal = AbortSignal.any([shutdown, AbortSignal.timeout(remaining)]);
   const scope = {
     userId: job.userId,
@@ -58,10 +69,9 @@ export async function runQueuedRender(job: RenderLease, shutdown: AbortSignal) {
     const pixels = Buffer.concat(images.map(image => image.bytes));
     result = { status: 'screenshot-ready', evidence, pixels };
   } catch (error) {
-    // If cleanup couldn't be confirmed, keep the claim fenced until recovery instead of
-    // immediately admitting another job. Never publish after a lost lease or shutdown.
-    if (shutdown.aborted || (error instanceof Error && error.message === 'worker_cleanup_failed'))
-      return;
+    // An unconfirmed cleanup retains the slot for lease recovery. Normal renderer failures
+    // (including cancellation) return here only after restricted launcher cleanup completes.
+    if (error instanceof Error && error.message === 'worker_cleanup_failed') throw error;
     result = { status: 'failed' };
   } finally {
     if (artifactId) port.discard(artifactId);
@@ -81,7 +91,7 @@ export async function runQueuedRender(job: RenderLease, shutdown: AbortSignal) {
 const workerKey = Symbol.for('umami.analystRenderQueue.worker');
 const shared = globalThis as typeof globalThis & { [workerKey]?: boolean };
 
-/** Enabled on one trusted, long-lived built Next Node server in Ticket 01. */
+/** One local runner per enabled built Next server; PostgreSQL admits across replicas. */
 export function bootRenderWorker() {
   if (shared[workerKey] || !isAnalystRenderQueueEnabled() || !verifierLauncher()) return;
   const shutdown = new AbortController();

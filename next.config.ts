@@ -103,16 +103,20 @@ const apiHeaders = [
   },
 ];
 
+function privateAssistantHeaders(prefix: string) {
+  // Next applies incoming-path headers before dispatch/rewrites. Override the generic API
+  // cache policy for chat detail and polling, including denials and a local API alias.
+  const chat = `${prefix}/ai/assistant/chats/:chatId`;
+  return [chat, `${chat}/visual-jobs`].map(source => ({
+    source,
+    headers: [{ key: 'Cache-Control', value: 'private, no-store' }],
+  }));
+}
+
 const headers = [
   {
     source: '/api/:path*',
     headers: apiHeaders,
-  },
-  {
-    // Next keeps headers already set by routing. Override the generic API cache policy here
-    // as well as in the handler so polling responses (including auth failures) are not stored.
-    source: '/api/ai/assistant/chats/:chatId/visual-jobs',
-    headers: [{ key: 'Cache-Control', value: 'private, no-store' }],
   },
   {
     source: '/:path*',
@@ -132,6 +136,7 @@ if (isProd) {
 }
 
 const rewrites = [];
+const assistantCachePrefixes = ['/api'];
 
 if (trackerScriptURL) {
   rewrites.push({
@@ -160,6 +165,7 @@ if (isRelativeUrl(apiUrl)) {
       source: `${normalizedApiUrl}/:path*`,
       headers: apiHeaders,
     });
+    assistantCachePrefixes.push(normalizedApiUrl);
 
     rewrites.push({
       source: `${normalizedApiUrl}/:path*`,
@@ -167,6 +173,9 @@ if (isRelativeUrl(apiUrl)) {
     });
   }
 }
+
+// Keep these last among API header rules so the generic cache policy cannot mask them.
+headers.push(...assistantCachePrefixes.flatMap(privateAssistantHeaders));
 
 const redirects = [
   {
@@ -269,7 +278,8 @@ export default withNextIntl({
     useTypeScriptCli: true,
   },
   async headers() {
-    return headers;
+    // Next prefixes the sources in place when processing BASE_PATH.
+    return headers.map(rule => ({ ...rule }));
   },
   async rewrites() {
     return [

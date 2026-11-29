@@ -26,6 +26,9 @@ export const VISUAL_JOB_STATUSES = [
   'queued',
   'rendering',
   'screenshot-ready',
+  'inspecting',
+  'inspected',
+  'inspection-failed',
   'stale',
   'failed',
 ] as const;

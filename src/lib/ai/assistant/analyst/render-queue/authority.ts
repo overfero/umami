@@ -13,17 +13,9 @@ import { getBoard } from '@/queries/prisma/board';
 import { getUser } from '@/queries/prisma/user';
 import { getWebsite } from '@/queries/prisma/website';
 import type { TaskScope } from '../task';
+import { expectedWidgetsSchema, type RenderTarget } from './target';
 
-export const expectedWidgetsSchema = z
-  .array(
-    z.object({
-      id: z.string().min(1).max(100),
-      definitionHash: z.string().regex(/^[0-9a-f]{64}$/),
-    }),
-  )
-  .min(1)
-  .max(20);
-export const analysisRevisionsSchema = z.record(z.uuid(), z.number().int().positive());
+export type { RenderTarget } from './target';
 
 export function nativeDefinitionHash(type: string, entityId: string, props: unknown) {
   return createHash('sha256')
@@ -38,11 +30,9 @@ export function nativeDefinitionHash(type: string, entityId: string, props: unkn
     .digest('hex');
 }
 
-export type RenderTarget = NonNullable<Awaited<ReturnType<typeof captureTarget>>>;
-
 // The caller's share token, cached role, or model-provided widget ids are never render authority.
 // This runs on the primary, in the existing bounded read-only AI scope (not the read replica).
-async function captureTarget(userId: string, boardId: string) {
+async function captureTarget(userId: string, boardId: string): Promise<RenderTarget | null> {
   const user = await getUser(userId);
   if (!user) return null;
   const auth: Auth = { user: { ...user, isAdmin: user.role === 'admin' } };
@@ -136,33 +126,36 @@ export function captureRenderTarget(userId: string, boardId: string, signal: Abo
 
 /** A background grant survives turn settlement, not task cancellation/deletion/expiry. */
 export function currentRenderTarget(job: TaskScope & RenderTarget, signal: AbortSignal) {
-  return withAiRead(async () => {
-    const scope = { userId: job.userId, chatId: job.chatId };
-    const task = await getAiQueryScope()!.tx.analystTask.findFirst({
-      where: {
-        id: job.taskId,
-        ...scope,
-        chat: { userId: job.userId },
-        status: { in: ['running', 'awaiting_user', 'complete', 'blocked'] },
-        expiresAt: { gt: new Date() },
-      },
-      select: { id: true },
-    });
-    if (!task) return false;
-    const latest = await captureTarget(job.userId, job.boardId);
-    if (!latest || latest.boardRevision !== job.boardRevision) return false;
-    const keys = Object.keys(latest.analysisRevisions);
-    if (
-      keys.length !== Object.keys(job.analysisRevisions).length ||
-      keys.some(key => latest.analysisRevisions[key] !== job.analysisRevisions[key])
-    )
-      return false;
-    return (
-      latest.expectedWidgets.length === job.expectedWidgets.length &&
-      latest.expectedWidgets.every((widget, index) => {
-        const expected = job.expectedWidgets[index];
-        return widget.id === expected.id && widget.definitionHash === expected.definitionHash;
-      })
-    );
-  }, signal);
+  return withAiRead(() => currentRenderTargetInScope(job), signal);
+}
+
+/** Reuse the same authority checks inside the short primary settlement transaction. */
+export async function currentRenderTargetInScope(job: TaskScope & RenderTarget) {
+  const scope = { userId: job.userId, chatId: job.chatId };
+  const task = await getAiQueryScope()!.tx.analystTask.findFirst({
+    where: {
+      id: job.taskId,
+      ...scope,
+      chat: { userId: job.userId },
+      status: { in: ['running', 'awaiting_user', 'complete', 'blocked'] },
+      expiresAt: { gt: new Date() },
+    },
+    select: { id: true },
+  });
+  if (!task) return false;
+  const latest = await captureTarget(job.userId, job.boardId);
+  if (!latest || latest.boardRevision !== job.boardRevision) return false;
+  const keys = Object.keys(latest.analysisRevisions);
+  if (
+    keys.length !== Object.keys(job.analysisRevisions).length ||
+    keys.some(key => latest.analysisRevisions[key] !== job.analysisRevisions[key])
+  )
+    return false;
+  return (
+    latest.expectedWidgets.length === job.expectedWidgets.length &&
+    latest.expectedWidgets.every((widget, index) => {
+      const expected = job.expectedWidgets[index];
+      return widget.id === expected.id && widget.definitionHash === expected.definitionHash;
+    })
+  );
 }

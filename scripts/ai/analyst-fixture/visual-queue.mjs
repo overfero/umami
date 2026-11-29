@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { chromium, expect, request } from '@playwright/test';
 import { fixtureSchema } from '../../../src/lib/ai/fixture-database.mjs';
+import { completeDockerFreeEvidence } from './visual-evidence.mjs';
 
 // Classify only the fixture's own routes. Never log URLs, headers, bodies, or console/error text.
 function assistantRequest(req, origin) {
@@ -26,7 +27,16 @@ function assistantRequest(req, origin) {
 }
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-const jobStatuses = ['queued', 'rendering', 'screenshot-ready', 'stale', 'failed'];
+const jobStatuses = [
+  'queued',
+  'rendering',
+  'screenshot-ready',
+  'inspecting',
+  'inspected',
+  'inspection-failed',
+  'stale',
+  'failed',
+];
 
 // Compare safe projections only; never use raw response data in an assertion or diagnostic.
 function jobSummary(jobs, id) {
@@ -58,6 +68,7 @@ export async function testVisualQueue({
   databaseUrl,
   restartWithWorker,
   dockerFree = false,
+  inspect = false,
 }) {
   const schema = fixtureSchema(databaseUrl);
   assert.match(schema ?? '', /^analyst_fixture_[a-f0-9]{24}$/);
@@ -314,13 +325,83 @@ export async function testVisualQueue({
     stage = 'restarting fixture with worker';
     await restartWithWorker();
     await waitForServer('waiting for heartbeat after worker restart');
+    // The Docker fixture repairs its draft; the 12-widget lane inspects its initial revision.
+    const revision = dockerFree ? 1 : 2;
+    const resultText = `Visual inspection of board revision ${revision} reported no issues in the captured screenshots.`;
+    const resultSummary = body => {
+      const matches = (Array.isArray(body?.messages) ? body.messages : []).filter(
+        message => message?.id === jobId,
+      );
+      return {
+        count: matches.length,
+        expectedResult: Boolean(
+          matches[0]?.role === 'assistant' && matches[0]?.parts?.[0]?.text?.startsWith(resultText),
+        ),
+      };
+    };
+    if (inspect) {
+      // Do not open a chat, request chat history, or poll visual jobs until the worker has
+      // finished. The owned DB is used here only as a barrier; acceptance is through chat.
+      stage = 'waiting for automatic inspection with the tab closed';
+      await expect
+        .poll(
+          () =>
+            sql(`select status from analyst_render_job where id = '${jobId}'::uuid;`)
+              .split('\n')
+              .at(-1),
+          { timeout: 90_000 },
+        )
+        .toBe('inspected');
+      check('no additional turn while the tab is closed', turnRequests, 1);
+      const original = await call(
+        'originating chat history contains durable result',
+        'get',
+        `${chats}/${id}`,
+        200,
+        { headers },
+      );
+      checkPrivate('originating chat cache policy', original);
+      check('one persisted fixture result', resultSummary(await original.json()), {
+        count: 1,
+        expectedResult: true,
+      });
+      const unrelated = await call(
+        'unrelated chat history unchanged',
+        'get',
+        `${chats}/${another.id}`,
+        200,
+        { headers },
+      );
+      check('no result in unrelated chat', resultSummary(await unrelated.json()).count, 0);
+      checkPrivate(
+        'foreign chat history denial cache policy',
+        await call('foreign chat cannot read result', 'get', `${chats}/${id}`, 404, {
+          headers: stranger,
+        }),
+      );
+      checkPrivate(
+        'anonymous chat history denial cache policy',
+        await call('anonymous caller cannot read result', 'get', `${chats}/${id}`, 401),
+      );
+    }
     stage = 'reopening the originating chat from history';
     const beforeReopen = turnRequests;
     const reopened = await open();
     await reopened.getByRole('button', { name: title, exact: true }).click({ timeout: 15_000 });
-    stage = 'waiting for screenshot-ready in the reopened chat';
+    stage = inspect
+      ? 'waiting for the durable inspection message'
+      : 'waiting for screenshot-ready in the reopened chat';
+    if (inspect) {
+      await expect(
+        reopened.getByRole('log', { name: 'Messages' }).getByText(resultText, { exact: false }),
+      ).toHaveCount(1, { timeout: 15_000 });
+    }
     await expect(
-      reopened.getByText('Visual check: screenshot-ready (not visually verified)'),
+      reopened.getByText(
+        inspect
+          ? 'Visual check: inspected'
+          : 'Visual check: screenshot-ready (not visually verified)',
+      ),
     ).toBeVisible({ timeout: 90_000 });
     check('reopening the chat sends no new turn', turnRequests - beforeReopen, 0);
     const ready = await call('owner ready poll status', 'get', path, 200, { headers });
@@ -328,23 +409,37 @@ export async function testVisualQueue({
     const readyJobs = await json('reading owner ready poll JSON', ready);
     check('owner ready poll returns the original metadata-only job', jobSummary(readyJobs, jobId), {
       count: 1,
-      status: 'screenshot-ready',
+      status: inspect ? 'inspected' : 'screenshot-ready',
       idValid: true,
       idMatches: true,
       metadataOnly: true,
     });
+    if (inspect) {
+      const cleanup =
+        sql(`select (pixels is null)::text || ':' || (inspection_result is not null)::text
+        from analyst_render_job where id = '${jobId}'::uuid;`)
+          .split('\n')
+          .at(-1);
+      check(
+        'completed inspection already discarded pixels and retained only evidence',
+        cleanup,
+        'true:true',
+      );
+    }
     if (dockerFree) {
-      stage = 'checking 12-widget PNG evidence without reading pixels';
-      const covered = sql(`select count(*) from analyst_render_job j
-        where j.id = '${jobId}'::uuid and j.pixels is not null
-          and jsonb_array_length(j.receipt->'receipt'->'views') between 2 and 6
-          and (select count(distinct view->'viewport'->>'width')
-               from jsonb_array_elements(j.receipt->'receipt'->'views') as v(view)) = 2
-          and not exists (select 1 from jsonb_array_elements(j.receipt->'receipt'->'views') as v(view)
-                          where jsonb_array_length(view->'widgets') <> 12);`)
+      stage = 'checking settled 12-widget inspection evidence without reading pixels';
+      const evidence = sql(`select jsonb_build_object(
+        'receipt', inspection_result->'receipt', 'observations', inspection_result->'observations',
+        'dispatched', inspection_dispatched, 'attempts', inspection_attempts,
+        'pixelsCleared', pixels is null, 'rawReceiptCleared', receipt is null
+      ) from analyst_render_job where id = '${jobId}'::uuid and chat_id = '${id}'::uuid;`)
         .split('\n')
         .at(-1);
-      check('full synthetic board represented in both viewports', covered === '1', true);
+      check(
+        'exact 12-widget coverage and complete settled observations',
+        completeDockerFreeEvidence(evidence),
+        true,
+      );
     }
     stage = 'changing the saved board revision';
     // Deterministic revision change after render. Neither stale readiness nor pixels are exposed.
@@ -376,7 +471,7 @@ export async function testVisualQueue({
       headers: stranger,
     });
     stage = 'reading the stale database row without pixels';
-    const row = sql(`select status || ':' || (pixels is null) from analyst_render_job
+    const row = sql(`select status || ':' || (pixels is null)::text from analyst_render_job
       where id = '${jobId}'::uuid;`)
       .split('\n')
       .at(-1);
@@ -390,7 +485,11 @@ export async function testVisualQueue({
       { status: 'stale', pixelsCleared: true },
     );
     console.log(
-      'Ticket 01: real chat queued, tab closed, built server restarted, restricted screenshot-ready, private polling, stale revision denied',
+      dockerFree
+        ? 'Ticket 04: real Bubblewrap render, complete 12-widget controlled inspection, one durable originating chat result, stale revision denied'
+        : inspect
+          ? 'Ticket 02: real restricted render, controlled vision, one durable originating chat result with tab closed, stale revision denied'
+          : 'Ticket 01: real chat queued, tab closed, built server restarted, restricted screenshot-ready, private polling, stale revision denied',
     );
   } catch (error) {
     const ui =
@@ -406,8 +505,8 @@ export async function testVisualQueue({
                     ?.matches(':disabled, [aria-disabled="true"]') ?? null,
                 busy: body.querySelector('[role="log"]')?.getAttribute('aria-busy') === 'true',
                 alerts: body.querySelectorAll('[role="alert"]').length,
-                jobs: ['queued', 'rendering', 'screenshot-ready', 'stale', 'failed'].filter(
-                  status => body.querySelector(`[data-visual-job-status="${status}"]`),
+                jobs: Array.from(body.querySelectorAll('[data-visual-job-status]'), element =>
+                  element.getAttribute('data-visual-job-status'),
                 ),
               }),
               undefined,
@@ -416,12 +515,14 @@ export async function testVisualQueue({
             .catch(() => null)
         : null;
     console.error(
-      '[ticket01-fixture]',
+      '[visual-queue-fixture]',
       JSON.stringify({ stage, failureCheck, apiStatuses, network, turnRequests, issues, ui }),
     );
     // Playwright call logs can include raw browser output or request identifiers.
     const failure = error?.name === 'TimeoutError' ? 'timed out' : 'failed';
-    throw new Error(`Ticket 01 browser fixture ${failure} while ${stage}; see [ticket01-fixture]`);
+    throw new Error(
+      `Visual queue browser fixture ${failure} while ${stage}; see [visual-queue-fixture]`,
+    );
   } finally {
     await browser.close();
     await api.dispose();

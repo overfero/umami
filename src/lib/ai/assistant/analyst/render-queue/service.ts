@@ -2,7 +2,8 @@ import { isAnalystRenderQueueEnabled, isAnalystVerifierEnabled } from '@/lib/ana
 import type { VisualJob } from '../../protocol';
 import { currentRenderTarget } from './authority';
 import {
-  clearReadyRender,
+  currentEvidenceStatus,
+  invalidateRenderEvidence,
   isReadyRender,
   listChatRenders,
   readyRender,
@@ -21,17 +22,24 @@ export async function chatVisualJobs(
   for (const row of rows) {
     const stale =
       row.expired || !isAnalystVerifierEnabled() || !(await currentRenderTarget(row, signal));
-    if (stale && row.status === 'screenshot-ready') await clearReadyRender(row);
-    // Don't report readiness if an expiry/cascade/invalidating poll won during authorization.
-    const cleared =
-      row.status === 'screenshot-ready' && !stale && !(await isReadyRender(userId, chatId, row.id));
-    jobs.push({ id: row.id, status: stale || cleared ? 'stale' : row.status });
+    const hasEvidence = [
+      'screenshot-ready',
+      'inspecting',
+      'inspected',
+      'inspection-failed',
+    ].includes(row.status);
+    if (stale && hasEvidence) await invalidateRenderEvidence(row);
+    // Re-read the status after authority checks; expiry, invalidation or settlement could win in between.
+    let status = row.status;
+    if (stale) status = 'stale';
+    else if (hasEvidence) status = await currentEvidenceStatus(userId, chatId, row.id);
+    jobs.push({ id: row.id, status });
   }
   return jobs;
 }
 
-/** Server-only seam for a future inspector; never a chat/API tool, URL, or bearer credential.
- * Consumers must reauthorize again at any external disclosure and final result write. */
+/** Owner-only server read seam; never a chat/API tool, URL, or bearer credential. The worker
+ * uses its own lease-fenced read and reauthorizes before disclosure and settlement. */
 export async function readScreenshotReady(
   userId: string,
   chatId: string,
@@ -43,7 +51,7 @@ export async function readScreenshotReady(
   const artifact = await readyRender(userId, chatId, id);
   if (!artifact) return null;
   if (!(await currentRenderTarget(artifact, signal))) {
-    await clearReadyRender({ id, userId, chatId });
+    await invalidateRenderEvidence({ id, userId, chatId });
     return null;
   }
   const evidence = artifact.evidence as RenderEvidence;

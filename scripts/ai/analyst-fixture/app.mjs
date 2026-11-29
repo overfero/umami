@@ -142,6 +142,9 @@ export function writeReceipt(dir, nonce, buildId, databaseUrl = FIXTURE_DATABASE
       providerSha256: sha256(
         readFileSync(join(dir, 'scripts/ai/analyst-fixture/offline-provider.mjs')),
       ),
+      visionSha256: sha256(
+        readFileSync(join(dir, 'src/lib/ai/assistant/analyst/render-queue/offline-vision.mjs')),
+      ),
       issuedAt: Date.now(),
       databaseUrl,
       schema: fixtureSchema(databaseUrl),
@@ -151,18 +154,18 @@ export function writeReceipt(dir, nonce, buildId, databaseUrl = FIXTURE_DATABASE
   );
 }
 
-function readReceipt(root) {
+function readFixtureReceipt(dir) {
   try {
-    return JSON.parse(readFileSync(join(root, '.analyst-fixture-receipt.json'), 'utf8'));
+    return JSON.parse(readFileSync(join(dir, '.analyst-fixture-receipt.json'), 'utf8'));
   } catch {
-    throw new Error('Fixture receipt unavailable');
+    throw new Error('Missing or invalid fixture ownership receipt');
   }
 }
 
 /** Removes only the invocation's real, receipt-bound temp root; callers first clean its DB. */
 export function cleanupFixtureProject(dir, nonce, databaseUrl) {
   const root = realpathSync(dir);
-  const receipt = readReceipt(root);
+  const receipt = readFixtureReceipt(root);
   if (
     root !== dir ||
     dirname(root) !== systemTemp() ||
@@ -196,6 +199,7 @@ export function fixtureEnv({
   verifierRuntime = undefined,
   visualQueue = false,
   renderWorker = false,
+  inspect = false,
 }) {
   return {
     PATH: process.env.PATH,
@@ -209,6 +213,9 @@ export function fixtureEnv({
     ...(visualQueue && !flagsOff ? { AI_ANALYST_RENDER_QUEUE_ENABLED: 'true' } : {}),
     ...(visualQueue && renderWorker && !flagsOff
       ? { AI_ANALYST_RENDER_WORKER_ENABLED: 'true' }
+      : {}),
+    ...(visualQueue && renderWorker && inspect && !flagsOff
+      ? { AI_ANALYST_INSPECTION_WORKER_ENABLED: 'true' }
       : {}),
     DATABASE_URL: databaseUrl,
     PGOPTIONS: `-c search_path=${fixtureSchema(databaseUrl)}`,
@@ -245,15 +252,19 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const flagsOff = process.env.ANALYST_FIXTURE_FLAGS === 'off';
   const built = process.env.ANALYST_FIXTURE_BUILT === '1';
   const visualQueue = process.env.ANALYST_FIXTURE_VISUAL_QUEUE === '1';
+  const inspect = process.env.ANALYST_FIXTURE_VISUAL_INSPECTION === '1';
+  const dockerFree = process.env.ANALYST_FIXTURE_BUBBLEWRAP_RUNTIME !== undefined;
+  if (dockerFree && (!visualQueue || !inspect))
+    throw new Error('The Docker-free fixture requires the built visual queue and inspection');
+  if (inspect && !visualQueue) throw new Error('The inspection fixture requires the visual queue');
   if (visualQueue && (!built || flagsOff || offPort))
     throw new Error('The visual queue test requires one built flags-on fixture');
   const piRoot = process.env.AI_PI_ROOT;
   if (!piRoot && !flagsOff)
     throw new Error('AI_PI_ROOT (pinned Pi install) required for the offline turn');
-  const verifierRuntime =
-    process.env.ANALYST_FIXTURE_BUBBLEWRAP_RUNTIME === undefined
-      ? undefined
-      : validateBubblewrapRuntime(process.env.ANALYST_FIXTURE_BUBBLEWRAP_RUNTIME);
+  const verifierRuntime = dockerFree
+    ? validateBubblewrapRuntime(process.env.ANALYST_FIXTURE_BUBBLEWRAP_RUNTIME)
+    : undefined;
   const schemaOnly = process.env.ANALYST_FIXTURE_SCHEMA_ONLY === '1';
   const verifier =
     !!verifierRuntime ||
@@ -288,7 +299,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       databaseUrl: provisionFixtureDatabase(dir, nonce.slice(0, 24), { schemaOnly }),
     }),
     cleanup: ({ databaseUrl }) => {
-      const receipt = readReceipt(dir);
+      const receipt = readFixtureReceipt(dir);
       if (
         receipt.root !== realpathSync(dir) ||
         receipt.databaseUrl !== databaseUrl ||
@@ -321,6 +332,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         built,
         databaseUrl,
         visualQueue,
+        inspect,
       };
       const next = join(dir, 'node_modules/.bin/next');
       const children = [];
@@ -401,7 +413,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
             port,
             databaseUrl,
             restartWithWorker,
-            dockerFree: !!verifierRuntime,
+            dockerFree,
+            inspect,
           });
           // Database fault injection below needs exclusive ownership of claims in this namespace.
           await Promise.all(children.map(stopChild));
@@ -425,6 +438,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
           if (integration.status !== 0)
             throw new Error(
               `Queue PostgreSQL integration failed (${integration.status ?? integration.signal})`,
+            );
+          if (dockerFree)
+            console.log(
+              'Ticket 04: same-schema PostgreSQL concurrency and inspection regression suite passed',
             );
           return;
         }
