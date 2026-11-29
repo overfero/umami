@@ -13,17 +13,9 @@ import { getBoard } from '@/queries/prisma/board';
 import { getUser } from '@/queries/prisma/user';
 import { getWebsite } from '@/queries/prisma/website';
 import type { TaskScope } from '../task';
+import { expectedWidgetsSchema, type RenderTarget } from './target';
 
-export const expectedWidgetsSchema = z
-  .array(
-    z.object({
-      id: z.string().min(1).max(100),
-      definitionHash: z.string().regex(/^[0-9a-f]{64}$/),
-    }),
-  )
-  .min(1)
-  .max(20);
-export const analysisRevisionsSchema = z.record(z.uuid(), z.number().int().positive());
+export type { RenderTarget } from './target';
 
 export function nativeDefinitionHash(type: string, entityId: string, props: unknown) {
   return createHash('sha256')
@@ -38,11 +30,9 @@ export function nativeDefinitionHash(type: string, entityId: string, props: unkn
     .digest('hex');
 }
 
-export type RenderTarget = NonNullable<Awaited<ReturnType<typeof captureTarget>>>;
-
 // The caller's share token, cached role, or model-provided widget ids are never render authority.
 // This runs on the primary, in the existing bounded read-only AI scope (not the read replica).
-async function captureTarget(userId: string, boardId: string) {
+async function captureTarget(userId: string, boardId: string): Promise<RenderTarget | null> {
   const user = await getUser(userId);
   if (!user) return null;
   const auth: Auth = { user: { ...user, isAdmin: user.role === 'admin' } };
