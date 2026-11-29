@@ -6,6 +6,7 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { startBubblewrap, validateBubblewrapRuntime, WORKER } from './bubblewrap.mjs';
 
 export const VERIFIER_IMAGE = 'umami-analyst-verifier:local';
 /** Never resolvable: the container has no network; requests to it are intercepted in-browser. */
@@ -44,9 +45,10 @@ export function dockerArgs(name, image = VERIFIER_IMAGE) {
   ];
 }
 
-const launchers = new WeakSet();
+const launchers = new WeakMap();
 /** True only for launchers built here (the dispatcher's isolation precondition). */
-export const isRestrictedLauncher = launcher => launchers.has(launcher);
+export const isRestrictedLauncher = (launcher, kind = undefined) =>
+  launchers.has(launcher) && (kind === undefined || launchers.get(launcher) === kind);
 
 /** @param {{ spawn?: typeof nodeSpawn, image?: string }} [options]
  * Host-only immutable image injection; never a request/model tool argument.
@@ -149,6 +151,62 @@ export function createDockerLauncher({ spawn = nodeSpawn, image = VERIFIER_IMAGE
     return child;
   };
   const launcher = Object.freeze({ launch, origin: VERIFIER_ORIGIN });
-  launchers.add(launcher);
+  launchers.set(launcher, 'docker');
+  return launcher;
+}
+
+/** Trusted opt-in Linux runtime. The worker entrypoint and origin are never user-selectable. */
+export function createBubblewrapLauncher({ runtime }) {
+  const stage = validateBubblewrapRuntime(runtime);
+  const launcher = Object.freeze({
+    origin: VERIFIER_ORIGIN,
+    launch() {
+      const { proc, cleanup } = startBubblewrap(stage, [WORKER]);
+      const child = new EventEmitter();
+      let fragments = [];
+      let bytes = 0;
+      let failed = false;
+      const fail = () => {
+        if (failed) return;
+        failed = true;
+        fragments = [];
+        child.emit('error', new Error('invalid_worker_transport'));
+        void cleanup().catch(() => undefined);
+      };
+      proc.stdout.on('data', chunk => {
+        if (failed) return;
+        for (let start = 0; start < chunk.length; ) {
+          const newline = chunk.indexOf(10, start);
+          const end = newline === -1 ? chunk.length : newline;
+          bytes += end - start;
+          if (bytes > LINE_LIMIT) return fail();
+          if (end > start) fragments.push(chunk.subarray(start, end));
+          if (newline === -1) return;
+          try {
+            if (bytes)
+              child.emit('message', JSON.parse(Buffer.concat(fragments, bytes).toString()));
+          } catch {
+            return fail();
+          }
+          fragments = [];
+          bytes = 0;
+          start = end + 1;
+        }
+      });
+      proc.stdin.on('error', fail);
+      proc.on('error', fail);
+      proc.on('close', code => {
+        if (bytes) fail(); // A partial final frame is not a valid clean exit.
+        child.emit('close', code);
+      });
+      return Object.assign(child, {
+        cleanup,
+        send(message) {
+          if (!failed && proc.stdin.writable) proc.stdin.write(`${JSON.stringify(message)}\n`);
+        },
+      });
+    },
+  });
+  launchers.set(launcher, 'bubblewrap');
   return launcher;
 }

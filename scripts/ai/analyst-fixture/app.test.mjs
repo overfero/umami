@@ -125,6 +125,22 @@ test('child env is an explicit allowlist with no live provider keys', () => {
   assert.equal(env.AI_OFFLINE_FIXTURE, 'analyst-synthetic-v1');
 });
 
+test('Bubblewrap fixture forwards only its explicit runtime, never a Docker image', () => {
+  const env = fixtureEnv({
+    dir: '/fixture',
+    port: '3327',
+    nonce: 'ab'.repeat(32),
+    piRoot: '/pi',
+    verifier: true,
+    verifierImage: 'wrong-image',
+    verifierRuntime: '/operator/isolated-runtime',
+  });
+  assert.equal(env.AI_ANALYST_VERIFIER_ENABLED, 'true');
+  assert.equal(env.AI_ANALYST_VERIFIER_LAUNCHER, 'bubblewrap');
+  assert.equal(env.AI_ANALYST_VERIFIER_RUNTIME, '/operator/isolated-runtime');
+  assert.equal(env.AI_ANALYST_VERIFIER_IMAGE, undefined);
+});
+
 test('systemTemp ignores $TMPDIR (e.g. repo scratch) and refuses discovery ancestors', () => {
   const saved = process.env.TMPDIR;
   process.env.TMPDIR = resolve('.');

@@ -111,12 +111,14 @@ release. Unsupported formats fail closed.
 
 ## Restricted launcher and offline fixture (integration round 2)
 
-- `src/lib/analyst-verifier/launcher.mjs` is the trusted launcher. For each job it starts one
+- For the Docker-free option and supported Linux host checks, see the
+  [Bubblewrap runbook](../../docs/ai-analyst-docker-free.md).
+- In Docker mode `src/lib/analyst-verifier/launcher.mjs` starts one
   `umami-analyst-verifier:local` container (`--network none`, uid 10001, `--cap-drop ALL`,
   `--read-only`, `no-new-privileges`, no mounts, no env, tmpfs `/tmp`). The only channel is
   stdio JSON lines. The capability exchange and the canvas/receipt GETs are answered by the host
   (`canvas.mjs`) over that channel. No network proxy exists, and the browser aborts every other
-  request. `createVerifierPort` accepts only launchers built by `createDockerLauncher`; a
+  request. `createVerifierPort` accepts only branded Docker or Bubblewrap launchers; a
   `{launch, origin}` callback object yields no port.
 - Bootstrap: with `AI_ANALYST_VERIFIER_ENABLED=true` AND `AI_ANALYST_VERIFIER_LAUNCHER=docker`,
   `deps.ts` registers the docker launcher. Both are default-off and there is no host fallback.

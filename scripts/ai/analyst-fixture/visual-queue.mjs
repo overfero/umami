@@ -53,7 +53,12 @@ function cacheSummary(response) {
   };
 }
 
-export async function testVisualQueue({ port, databaseUrl, restartWithWorker }) {
+export async function testVisualQueue({
+  port,
+  databaseUrl,
+  restartWithWorker,
+  dockerFree = false,
+}) {
   const schema = fixtureSchema(databaseUrl);
   assert.match(schema ?? '', /^analyst_fixture_[a-f0-9]{24}$/);
   const origin = `http://127.0.0.1:${port}`;
@@ -78,7 +83,9 @@ export async function testVisualQueue({ port, databaseUrl, restartWithWorker }) 
       { input: `set search_path to ${schema};\n${statement}`, encoding: 'utf8' },
     ).trim();
   const chats = '/api/ai/assistant/chats';
-  const prompt = 'Build a synthetic pageviews board for the visual queue';
+  const prompt = dockerFree
+    ? 'Build the 12-widget synthetic board for Docker-free visual verification'
+    : 'Build a synthetic pageviews board for the visual queue';
   const title = prompt.slice(0, 60);
   let stage = 'starting fixture';
   let failureCheck;
@@ -326,6 +333,19 @@ export async function testVisualQueue({ port, databaseUrl, restartWithWorker }) 
       idMatches: true,
       metadataOnly: true,
     });
+    if (dockerFree) {
+      stage = 'checking 12-widget PNG evidence without reading pixels';
+      const covered = sql(`select count(*) from analyst_render_job j
+        where j.id = '${jobId}'::uuid and j.pixels is not null
+          and jsonb_array_length(j.receipt->'receipt'->'views') between 2 and 6
+          and (select count(distinct view->'viewport'->>'width')
+               from jsonb_array_elements(j.receipt->'receipt'->'views') as v(view)) = 2
+          and not exists (select 1 from jsonb_array_elements(j.receipt->'receipt'->'views') as v(view)
+                          where jsonb_array_length(view->'widgets') <> 12);`)
+        .split('\n')
+        .at(-1);
+      check('full synthetic board represented in both viewports', covered === '1', true);
+    }
     stage = 'changing the saved board revision';
     // Deterministic revision change after render. Neither stale readiness nor pixels are exposed.
     const changed = sql(`with changed as (

@@ -65,6 +65,9 @@ export function nextStep(messages) {
       ? prompt.content
       : (prompt?.content ?? []).map(c => c.text ?? '').join('');
   // Existing-board scenario: "Change board <uuid>" → readback, request_change (human confirm).
+  // The Pi extension is loaded with a file-specific read grant; keep this self-contained.
+  if (promptText === 'Build the 12-widget synthetic board for Docker-free visual verification')
+    return dockerFreeStep(results);
   const target = /\bChange board ([0-9a-f-]{36})\b/.exec(promptText)?.[1];
   if (target) return changeStep(results, target);
   const last = results.at(-1);
@@ -110,6 +113,38 @@ export function nextStep(messages) {
         }`,
       };
   }
+}
+
+function dockerFreeStep(results) {
+  if (results.length === 0)
+    return { tool: 'analyst_discover', args: { websiteId: FIXTURE_WEBSITE } };
+  const last = parse(results.at(-1)?.content?.[0]?.text ?? '');
+  if (!last?.ok) return { text: '12-widget fixture did not complete the request' };
+  if (results.length === 1) {
+    const draft = bundle('Synthetic pageviews');
+    draft.board.parameters.rows = Array.from({ length: 4 }, (_, row) => ({
+      id: `r${row + 1}`,
+      columns: Array.from({ length: 3 }, (_, col) => ({
+        id: `w${row * 3 + col + 1}`,
+        component: {
+          type: 'AnalysisWidget',
+          props: {
+            analysisRef: 'a1',
+            visualization: 'metric',
+            title: `Pageviews ${row * 3 + col + 1}`,
+          },
+        },
+      })),
+    }));
+    return {
+      tool: 'analyst_commit_draft',
+      args: { ...draft, operationKey: 'offline-12-widget-create' },
+    };
+  }
+  const boardId = parse(results[1]?.content?.[0]?.text ?? '')?.board?.id;
+  if (results.length === 2 && boardId) return { tool: 'analyst_readback', args: { boardId } };
+  if (results.length === 3 && boardId) return { tool: 'analyst_verify_render', args: { boardId } };
+  return { text: '12-widget fixture turn ended; a render request is not visual inspection.' };
 }
 
 function changeStep(results, boardId) {

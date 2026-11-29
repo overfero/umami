@@ -36,7 +36,7 @@ function verifyEngine() {
   if (query('select owner from public.ai_synthetic_owner;') !== 'umami-ai-synthetic-r3')
     throw new Error('Fixture engine refused');
 }
-export function provisionFixtureDatabase(root, nonce) {
+export function provisionFixtureDatabase(root, nonce, { schemaOnly = false } = {}) {
   const databaseUrl = uniqueFixtureDatabase(nonce);
   const schema = ownedNamespace(databaseUrl);
   verifyEngine();
@@ -46,12 +46,26 @@ export function provisionFixtureDatabase(root, nonce) {
     owner: FIXTURE_SCHEMA_OWNER,
   });
   try {
-    execFileSync(resolve('node_modules/.bin/prisma'), ['migrate', 'deploy'], {
-      cwd: root,
-      env: { PATH: process.env.PATH, HOME: '/tmp', DATABASE_URL: databaseUrl },
-      stdio: ['ignore', 'ignore', 'pipe'],
-      timeout: 120_000,
-    });
+    // For synthetic validation only: materialize the current Prisma model without migration
+    // history. Never use db push for an existing deployment or as migration constraint proof.
+    execFileSync(
+      resolve('node_modules/.bin/prisma'),
+      schemaOnly ? ['db', 'push'] : ['migrate', 'deploy'],
+      {
+        cwd: root,
+        env: { PATH: process.env.PATH, HOME: '/tmp', DATABASE_URL: databaseUrl },
+        stdio: ['ignore', 'ignore', 'pipe'],
+        timeout: 120_000,
+      },
+    );
+    if (schemaOnly) {
+      // Mirror only the synthetic admin seed normally inserted by migration 01.
+      query(`set search_path to ${schema};
+        insert into "user" (user_id, username, role, password) values (
+          '41e2b680-648e-4b09-bcd7-3e2b10c06264', 'admin', 'admin',
+          '$2b$10$BUli0c.muyCW1ErNJc3jL.vFRFtFJWrT8/GcR4A.sUdCznaXiqFXa'
+        );`);
+    }
     const seed = readFileSync(join(root, 'scripts/ai/analyst-fixture/seed.sql'), 'utf8');
     if (
       !seed.startsWith('-- Idempotent synthetic seed') ||

@@ -25,7 +25,11 @@ import {
   isolatedLauncher,
   registerIsolatedLauncher,
 } from '@/lib/analyst-verifier/port.mjs';
-import { createDockerLauncher } from '@/lib/analyst-verifier/launcher.mjs';
+import {
+  createBubblewrapLauncher,
+  createDockerLauncher,
+  isRestrictedLauncher,
+} from '@/lib/analyst-verifier/launcher.mjs';
 import { getUserTask } from './task';
 import type { AnalystDeps, VerifierPort } from './tools';
 import type { BoardParameters } from '@/lib/types';
@@ -265,11 +269,24 @@ export async function prepareVerifierWidgets(
 /** Both the flag AND a trusted registered restricted launcher are required; otherwise null. */
 export function verifierLauncher() {
   if (!isAnalystVerifierEnabled()) return null;
-  // Trusted bootstrap: only the explicit server setting selects the restricted Docker launcher.
-  if (!isolatedLauncher() && process.env.AI_ANALYST_VERIFIER_LAUNCHER === 'docker')
+  // Trusted bootstrap only. Explicit Bubblewrap mode must never reuse a Docker registration.
+  const mode = process.env.AI_ANALYST_VERIFIER_LAUNCHER;
+  const registered = isolatedLauncher();
+  if (mode === 'bubblewrap') {
+    if (registered) return isRestrictedLauncher(registered, mode) ? registered : null;
+    try {
+      registerIsolatedLauncher(
+        createBubblewrapLauncher({ runtime: process.env.AI_ANALYST_VERIFIER_RUNTIME }),
+      );
+    } catch {
+      // No host paths/secrets in request results. Operators run the documented preflight.
+      return null;
+    }
+  } else if (!registered && mode === 'docker') {
     registerIsolatedLauncher(
       createDockerLauncher({ image: process.env.AI_ANALYST_VERIFIER_IMAGE }),
     );
+  }
   return isolatedLauncher();
 }
 

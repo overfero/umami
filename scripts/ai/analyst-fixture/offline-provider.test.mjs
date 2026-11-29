@@ -44,6 +44,19 @@ test('existing-board scenario reports rejection honestly', () => {
   assert.equal(step.text, 'Offline change not applied: denied');
 });
 
+test('the 12-widget fixture prompt creates and verifies a normal saved board', () => {
+  const prompt = user('Build the 12-widget synthetic board for Docker-free visual verification');
+  const history = [prompt, result('analyst_discover', { ok: true })];
+  const draft = nextStep(history);
+  assert.equal(draft.tool, 'analyst_commit_draft');
+  const widgets = draft.args.board.parameters.rows.flatMap(row => row.columns);
+  assert.equal(new Set(widgets.map(widget => widget.id)).size, 12);
+  history.push(result('analyst_commit_draft', { ok: true, board: { id: BOARD, revision: 1 } }));
+  assert.equal(nextStep(history).tool, 'analyst_readback');
+  history.push(result('analyst_readback', { ok: true }));
+  assert.deepEqual(nextStep(history), { tool: 'analyst_verify_render', args: { boardId: BOARD } });
+});
+
 test('default prompt keeps the create/repair script', () => {
   assert.equal(nextStep([user('Build a synthetic pageviews board')]).tool, 'analyst_discover');
 });

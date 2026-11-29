@@ -3,7 +3,7 @@
 // automatic .env loading (and the `dotenv/config` import in next.config.ts) has nothing to
 // discover. The child receives an explicit env allowlist: no host secrets or credentials.
 // The assistant runs the synthetic-only offline provider (no live provider, no fallback), and
-// the verifier uses the restricted Docker launcher when its local image exists.
+// the verifier uses either the explicitly staged Linux runtime or the optional Docker launcher.
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
@@ -24,6 +24,7 @@ import { fileURLToPath } from 'node:url';
 import { provisionFixtureDatabase, cleanupFixtureDatabase } from './database.mjs';
 import { fixtureSchema } from '../../../src/lib/ai/fixture-database.mjs';
 import { withOwnedFixtureStartup, validateFixturePorts } from './startup.mjs';
+import { validateBubblewrapRuntime } from '../../../src/lib/analyst-verifier/bubblewrap.mjs';
 
 export const FIXTURE_DATABASE =
   'postgresql://ai_synthetic@127.0.0.1:25432/ai_synthetic?schema=analyst_fixture';
@@ -150,10 +151,18 @@ export function writeReceipt(dir, nonce, buildId, databaseUrl = FIXTURE_DATABASE
   );
 }
 
+function readReceipt(root) {
+  try {
+    return JSON.parse(readFileSync(join(root, '.analyst-fixture-receipt.json'), 'utf8'));
+  } catch {
+    throw new Error('Fixture receipt unavailable');
+  }
+}
+
 /** Removes only the invocation's real, receipt-bound temp root; callers first clean its DB. */
 export function cleanupFixtureProject(dir, nonce, databaseUrl) {
   const root = realpathSync(dir);
-  const receipt = JSON.parse(readFileSync(join(root, '.analyst-fixture-receipt.json'), 'utf8'));
+  const receipt = readReceipt(root);
   if (
     root !== dir ||
     dirname(root) !== systemTemp() ||
@@ -184,6 +193,7 @@ export function fixtureEnv({
   built = false,
   databaseUrl = FIXTURE_DATABASE,
   verifierImage = undefined,
+  verifierRuntime = undefined,
   visualQueue = false,
   renderWorker = false,
 }) {
@@ -214,8 +224,15 @@ export function fixtureEnv({
     ...(verifier && !flagsOff
       ? {
           AI_ANALYST_VERIFIER_ENABLED: 'true',
-          AI_ANALYST_VERIFIER_LAUNCHER: 'docker',
-          ...(verifierImage ? { AI_ANALYST_VERIFIER_IMAGE: verifierImage } : {}),
+          ...(verifierRuntime
+            ? {
+                AI_ANALYST_VERIFIER_LAUNCHER: 'bubblewrap',
+                AI_ANALYST_VERIFIER_RUNTIME: verifierRuntime,
+              }
+            : {
+                AI_ANALYST_VERIFIER_LAUNCHER: 'docker',
+                ...(verifierImage ? { AI_ANALYST_VERIFIER_IMAGE: verifierImage } : {}),
+              }),
         }
       : {}),
   };
@@ -233,12 +250,18 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const piRoot = process.env.AI_PI_ROOT;
   if (!piRoot && !flagsOff)
     throw new Error('AI_PI_ROOT (pinned Pi install) required for the offline turn');
+  const verifierRuntime =
+    process.env.ANALYST_FIXTURE_BUBBLEWRAP_RUNTIME === undefined
+      ? undefined
+      : validateBubblewrapRuntime(process.env.ANALYST_FIXTURE_BUBBLEWRAP_RUNTIME);
+  const schemaOnly = process.env.ANALYST_FIXTURE_SCHEMA_ONLY === '1';
   const verifier =
+    !!verifierRuntime ||
     spawnSync('docker', ['image', 'inspect', 'umami-analyst-verifier:local'], { stdio: 'ignore' })
       .status === 0;
   if (visualQueue && !verifier) throw new Error('Missing restricted verifier fixture image');
   let verifierImage;
-  if (visualQueue) {
+  if (visualQueue && !verifierRuntime) {
     verifierImage = spawnSync(
       'docker',
       ['image', 'inspect', '--format', '{{.Id}}', 'umami-analyst-verifier:local'],
@@ -261,9 +284,11 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   if (generated.status !== 0) throw new Error('prisma generate failed');
   await withOwnedFixtureStartup({
     ports: [port, offPort],
-    provision: () => ({ databaseUrl: provisionFixtureDatabase(dir, nonce.slice(0, 24)) }),
+    provision: () => ({
+      databaseUrl: provisionFixtureDatabase(dir, nonce.slice(0, 24), { schemaOnly }),
+    }),
     cleanup: ({ databaseUrl }) => {
-      const receipt = JSON.parse(readFileSync(join(dir, '.analyst-fixture-receipt.json'), 'utf8'));
+      const receipt = readReceipt(dir);
       if (
         receipt.root !== realpathSync(dir) ||
         receipt.databaseUrl !== databaseUrl ||
@@ -281,6 +306,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
           verifier,
           flagsOff,
           built,
+          schemaOnly,
           schema: fixtureSchema(databaseUrl),
         }),
       );
@@ -291,6 +317,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         piRoot,
         verifier,
         verifierImage,
+        verifierRuntime,
         built,
         databaseUrl,
         visualQueue,
@@ -370,7 +397,12 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         if (!children.length) throw new Error('Missing fixture child');
         if (visualQueue) {
           const { testVisualQueue } = await import('./visual-queue.mjs');
-          await testVisualQueue({ port, databaseUrl, restartWithWorker });
+          await testVisualQueue({
+            port,
+            databaseUrl,
+            restartWithWorker,
+            dockerFree: !!verifierRuntime,
+          });
           // Database fault injection below needs exclusive ownership of claims in this namespace.
           await Promise.all(children.map(stopChild));
           const integration = spawnSync(
