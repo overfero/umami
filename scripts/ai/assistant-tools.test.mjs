@@ -146,11 +146,11 @@ test('analyst schemas expose the exact nested definition/widget/repair contracts
   delete process.env.AI_ANALYST_ENABLED;
   const schema = name => tools.find(t => t.name === name).parameters;
   const registeredDefinition = schema('analyst_preview').properties.definition;
-  assert.equal(
-    registeredDefinition.description,
-    'unit is required for series and forbidden otherwise; groupBy only for breakdown. No visualization field (that is a widget prop).',
+  assert.ok(registeredDefinition.anyOf.every(branch => branch.additionalProperties === false));
+  assert.match(
+    tools.find(t => t.name === 'show_chart').description,
+    /query_breakdown and query_totals are not accepted/,
   );
-  assert.equal(registeredDefinition.additionalProperties, false);
   const site = '8991b2f4-f857-4264-b911-e502f2eba3e2';
   const definition = {
     schemaVersion: 1,
@@ -163,12 +163,33 @@ test('analyst schemas expose the exact nested definition/widget/repair contracts
     semanticBinding: { label: 'L', unit: 'u', population: 'p', meaningSource: 'user_confirmed' },
   };
   assert.ok(Value.Check(schema('analyst_preview'), { definition }));
+  const { unit, ...common } = definition;
+  const breakdown = { ...common, operation: 'breakdown', groupBy: { dimension: 'path' } };
+  assert.ok(
+    Value.Check(schema('analyst_preview'), { definition: { ...breakdown, metric: 'sessions' } }),
+  );
+  assert.ok(
+    Value.Check(schema('analyst_preview'), {
+      definition: { ...definition, metric: 'events', event: 'demo_checkout' },
+    }),
+  );
   // First guesses from the production run are rejected by the schema, not after a host round trip.
   for (const bad of [
     { websiteId: site, type: 'series', metric: 'pageviews', startAt: 0, endAt: 1 },
     { ...definition, visualization: 'line' },
     { ...definition, datePolicy: { type: 'absolute', startAt: 0, endAt: 1 } },
     { ...definition, semanticBinding: { label: 'L' } },
+    breakdown, // pageviews is not an Analyst breakdown metric
+    common, // series requires unit
+    { ...definition, metric: 'events' },
+    { ...definition, event: 'demo_checkout' },
+    { ...breakdown, metric: 'sessions', unit },
+    {
+      ...common,
+      operation: 'numeric_property',
+      metric: 'sum',
+      property: { owner: 'event', name: 'items' },
+    },
   ])
     assert.ok(!Value.Check(schema('analyst_preview'), { definition: bad }));
   const commit = component => ({

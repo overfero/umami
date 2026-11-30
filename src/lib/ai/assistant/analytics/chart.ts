@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { AssistantPart } from '../protocol';
 import { AnalyticsError } from './filters';
-import { getSeries, type ToolContext } from './results';
+import { lookupChartSeries, type ToolContext } from './results';
 
 const dates = {
   startAt: z.number().int().nonnegative().optional(),
@@ -54,14 +54,20 @@ export function chartPart(args: any, context: ToolContext | undefined, id: strin
         throw new AnalyticsError('invalid_chart', 'Unknown chart field', key);
     if (!['line', 'bar', 'table'].includes(args.kind))
       throw new AnalyticsError('invalid_chart', 'Invalid chart kind', 'kind');
-    const series = context && getSeries(context, args.resultId);
-    if (!series)
+    const result = context && lookupChartSeries(context, args.resultId);
+    if (result?.status === 'wrong_type')
+      throw new AnalyticsError(
+        'unsupported_result_type',
+        'show_chart only accepts query_series result IDs. Display breakdown rows or totals as text.',
+        'resultId',
+      );
+    if (result?.status !== 'found')
       throw new AnalyticsError(
         'unknown_result',
         'Unknown, foreign or expired resultId',
         'resultId',
       );
-    part = { type: 'result-chart', id, title: title.data, kind: args.kind, series };
+    part = { type: 'result-chart', id, title: title.data, kind: args.kind, series: result.series };
   } else {
     for (const key of Object.keys(args))
       if (!['component', 'title'].includes(key))

@@ -141,6 +141,7 @@ export interface AssistantToolError {
     | 'unsupported_metric'
     | 'invalid_chart'
     | 'unknown_result'
+    | 'unsupported_result_type'
     | 'result_too_large'
     | 'invalid_arguments'
     | 'denied';

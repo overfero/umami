@@ -60,7 +60,11 @@ describe('typed analytics', () => {
           { ...args, metric, endAt: Date.parse('2026-10-01T00:00:00Z') },
           host,
         ),
-      ).toMatchObject({ ok: false, code: 'result_too_large', message: expect.stringContaining('coarser') });
+      ).toMatchObject({
+        ok: false,
+        code: 'result_too_large',
+        message: expect.stringContaining('coarser'),
+      });
       expect(host.fetch).not.toHaveBeenCalled();
     },
   );
@@ -69,7 +73,11 @@ describe('typed analytics', () => {
     // The channel metrics route ignores limit and returns its entire grouped result.
     const rows = ['Direct', 'Search', 'Social'].slice(0, count).map((x, i) => ({ x, y: 5 - i }));
     host.fetch.mockResolvedValue(new Response(JSON.stringify(rows)));
-    const result = await executeTool('query_breakdown', { ...args, dimension: 'channel', limit: 1 }, host);
+    const result = await executeTool(
+      'query_breakdown',
+      { ...args, dimension: 'channel', limit: 1 },
+      host,
+    );
     expect(result).toMatchObject({
       ok: true,
       data: { rows: rows.slice(0, 1), truncated: count > 1, empty: count === 0 },
@@ -168,6 +176,15 @@ describe('typed analytics', () => {
         host,
       ),
     ).toMatchObject({ code: 'invalid_chart', path: 'props.websiteId' });
+    expect(host.parts).toHaveLength(0);
+  });
+  it('distinguishes a live breakdown result from a missing result for show_chart', async () => {
+    const host = input();
+    const resultId = saveResult(host.context, { rows: [{ x: '/', y: 2 }] });
+    expect(await executeTool('show_chart', { resultId, kind: 'table' }, host)).toMatchObject({
+      code: 'unsupported_result_type',
+      path: 'resultId',
+    });
     expect(host.parts).toHaveLength(0);
   });
   it('rejects oversized charts and series rather than truncating', async () => {

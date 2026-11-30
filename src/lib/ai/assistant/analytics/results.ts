@@ -33,13 +33,19 @@ export function saveResult(context: ToolContext, value: unknown) {
   while (state.results.size > 50) state.results.delete(state.results.keys().next().value!);
   return resultId;
 }
-export function getSeries(context: ToolContext, id: string): AssistantSeries | undefined {
+export function lookupChartSeries(context: ToolContext, id: string) {
   const state = chats.get(key(context));
   const entry = state?.results.get(id);
-  if (!entry || state.turn !== context.turn || entry.turn < context.turn - 1) return;
-  const value = entry.value as AssistantSeries;
-  if (!Array.isArray(value.buckets)) return;
+  if (!entry || state.turn !== context.turn || entry.turn < context.turn - 1)
+    return { status: 'missing' } as const;
+  const series = entry.value as AssistantSeries | undefined;
+  if (!Array.isArray(series?.buckets)) return { status: 'wrong_type' } as const;
   state.results.delete(id);
   state.results.set(id, entry);
-  return value;
+  return { status: 'found', series } as const;
+}
+
+export function getSeries(context: ToolContext, id: string): AssistantSeries | undefined {
+  const result = lookupChartSeries(context, id);
+  return result.status === 'found' ? result.series : undefined;
 }

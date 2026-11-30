@@ -65,8 +65,14 @@ export default function (pi) {
   const enumeration = values => Type.Union(values.map(Type.Literal));
   const range = {
     websiteId: Type.String({ format: 'uuid' }),
-    startAt: Type.Integer({ minimum: 0 }),
-    endAt: Type.Integer({ minimum: 0 }),
+    startAt: Type.Integer({
+      minimum: 0,
+      description: 'Start of requested range, Unix milliseconds',
+    }),
+    endAt: Type.Integer({
+      minimum: 0,
+      description: 'End of requested range, Unix milliseconds; after startAt',
+    }),
   };
   const property = Type.Object(
     {
@@ -187,7 +193,11 @@ export default function (pi) {
     }),
     show_chart: Type.Union([
       strict({
-        resultId: string(),
+        resultId: Type.String({
+          format: 'uuid',
+          description:
+            'Use the exact data.resultId from query_series in this chat. Breakdown and totals IDs are not chartable, even as a table.',
+        }),
         kind: enumeration(['line', 'bar', 'table']),
         title: optional(string()),
       }),
@@ -238,7 +248,8 @@ export default function (pi) {
   // Host re-validates every field strictly; these schemas only keep calls well-formed. No
   // taskId, principal, URL, capability or credential field exists in any analyst schema.
   const uuid = Type.String({ format: 'uuid' });
-  // Mirrors src/lib/analyst/definition.ts definitionSchema exactly (host still re-validates).
+  // Wire restrictions mirror the operation/metric rules in src/lib/analyst/definition.ts.
+  // The host still validates semantics, authorization, and data-dependent constraints.
   const dims = [
     'path',
     'title',
@@ -260,70 +271,92 @@ export default function (pi) {
     'language',
   ];
   const owner = enumeration(['event', 'session']);
-  const definition = strict(
-    {
-      schemaVersion: Type.Literal(1),
-      source: strict({ websiteId: uuid }),
-      operation: enumeration(['series', 'breakdown', 'totals', 'numeric_property']),
-      metric: Type.String({
-        description:
-          'series: pageviews|sessions|events; breakdown: sessions|events; totals: pageviews|visits|sessions|events|identified_users; numeric_property: sum|average|median|min|max|count',
+  const definitionFields = {
+    schemaVersion: Type.Literal(1),
+    source: strict({ websiteId: uuid }),
+
+    filters: optional(
+      Type.Array(
+        strict({
+          dimension: enumeration([...dims, 'distinctId']),
+          operator: enumeration(['eq', 'neq', 'c', 'dnc']),
+          values: Type.Array(Type.String(), { minItems: 1, maxItems: 20 }),
+        }),
+        { maxItems: 20 },
+      ),
+    ),
+    propertyFilters: optional(
+      Type.Array(
+        strict({
+          owner,
+          name: string(),
+          dataType: enumeration([1, 2, 4]),
+          operator: enumeration(['eq', 'neq', 'c', 'dnc', 'gt', 'gte', 'lt', 'lte', 'bf', 'af']),
+          value: string(),
+        }),
+        { maxItems: 20 },
+      ),
+    ),
+
+    datePolicy: Type.Union([
+      strict({
+        type: Type.Literal('fixed'),
+        startAt: Type.Integer({ minimum: 0 }),
+        endAt: Type.Integer({ minimum: 1, description: 'Exclusive end, Unix ms' }),
       }),
-      event: optional(
-        Type.String({ description: 'Exact custom event name; required only for metric events' }),
-      ),
-      filters: optional(
-        Type.Array(
-          strict({
-            dimension: enumeration([...dims, 'distinctId']),
-            operator: enumeration(['eq', 'neq', 'c', 'dnc']),
-            values: Type.Array(Type.String(), { minItems: 1, maxItems: 20 }),
-          }),
-          { maxItems: 20 },
-        ),
-      ),
-      propertyFilters: optional(
-        Type.Array(
-          strict({
-            owner,
-            name: string(),
-            dataType: enumeration([1, 2, 4]),
-            operator: enumeration(['eq', 'neq', 'c', 'dnc', 'gt', 'gte', 'lt', 'lte', 'bf', 'af']),
-            value: string(),
-          }),
-          { maxItems: 20 },
-        ),
-      ),
-      groupBy: optional(
-        strict({
-          dimension: enumeration(dims),
-          top: optional(Type.Integer({ minimum: 1, maximum: 50 })),
-        }),
-      ),
-      unit: optional(enumeration(['hour', 'day', 'month'])),
-      property: optional(strict({ owner, name: string() })),
-      datePolicy: Type.Union([
-        strict({
-          type: Type.Literal('fixed'),
-          startAt: Type.Integer({ minimum: 0 }),
-          endAt: Type.Integer({ minimum: 1, description: 'Exclusive end, Unix ms' }),
-        }),
-        strict({
-          type: Type.Literal('rolling'),
-          window: enumeration(['today', '24h', '7d', '30d', '90d']),
-        }),
-      ]),
-      timezone: Type.String({ description: 'IANA timezone, e.g. UTC' }),
-      semanticBinding: strict({
-        label: string(),
-        unit: string(),
-        population: string(),
-        meaningSource: enumeration(['user_confirmed', 'repository_definition', 'observed_only']),
+      strict({
+        type: Type.Literal('rolling'),
+        window: enumeration(['today', '24h', '7d', '30d', '90d']),
       }),
-    },
+    ]),
+    timezone: Type.String({ description: 'IANA timezone, e.g. UTC' }),
+    semanticBinding: strict({
+      label: string(),
+      unit: string(),
+      population: string(),
+      meaningSource: enumeration(['user_confirmed', 'repository_definition', 'observed_only']),
+    }),
+  };
+  const event = Type.String({
+    minLength: 1,
+    description: 'Exact custom event name from analytics_schema',
+  });
+  const groupBy = strict({
+    dimension: enumeration(dims),
+    top: optional(Type.Integer({ minimum: 1, maximum: 50 })),
+  });
+  const operationSchema = (operation, metrics, fields = {}) =>
+    strict({
+      ...definitionFields,
+      operation: Type.Literal(operation),
+      metric: enumeration(metrics),
+      ...fields,
+    });
+  const unit = enumeration(['hour', 'day', 'month']);
+  const aggregates = ['sum', 'average', 'median', 'min', 'max', 'count'];
+  const definition = Type.Union(
+    [
+      operationSchema('series', ['pageviews', 'sessions'], { unit }),
+      operationSchema('series', ['events'], { unit, event }),
+      operationSchema('breakdown', ['sessions'], { groupBy }),
+      operationSchema('breakdown', ['events'], { groupBy, event }),
+      operationSchema('totals', ['pageviews', 'visits', 'sessions']),
+      operationSchema('totals', ['identified_users'], {
+        filters: optional(Type.Array(Type.Never(), { maxItems: 0 })),
+        propertyFilters: optional(Type.Array(Type.Never(), { maxItems: 0 })),
+      }),
+      operationSchema('totals', ['events'], { event }),
+      operationSchema('numeric_property', aggregates, {
+        property: strict({ owner: Type.Literal('session'), name: string() }),
+      }),
+      operationSchema('numeric_property', aggregates, {
+        event,
+        property: strict({ owner: Type.Literal('event'), name: string() }),
+      }),
+    ],
     {
       description:
-        'unit is required for series and forbidden otherwise; groupBy only for breakdown. No visualization field (that is a widget prop).',
+        'Choose the branch matching operation, metric and event/property owner. Visualization belongs on the widget, not here.',
     },
   );
   const widget = strict({
@@ -419,24 +452,42 @@ export default function (pi) {
     }),
   });
   const descriptions = {
+    analytics_schema:
+      'Discover observed custom event and property names and types for an authorized website and date range. Returns events and property metadata, not a chart result ID.',
+    find_people:
+      'Search identified people on one website within the requested date range by literal text, optionally scoped to a named property. Returns matching people, not anonymous visits or a chart result ID.',
+    query_series:
+      'Read time buckets for one website, metric, date range, unit and IANA timezone. Returns data with buckets, total and resultId. Pass that exact ID immediately to show_chart to draw the same values. For a named custom event use metric events and filters.event.',
+    query_breakdown:
+      'Read ranked rows for one website and date range grouped by dimension (for example path for top pages). Returns data.rows ({x,y}), empty and truncated. Present rows as a text table; its resultId cannot be passed to show_chart or used as a saved Analyst analysis. Do not confuse tracked event counts with session conversion rates.',
+    query_totals:
+      'Read unfiltered totals for one website and date range. Returns counts including pageviews and identified people. Its resultId is not a chartable time series.',
+    show_chart:
+      'Display an inline chart or table from the exact resultId of query_series in this chat (prefer the same turn); query_breakdown and query_totals are not accepted even with kind table. Alternatively pass an approved native component. Success displays a chat part; it does not save a board or verify rendering.',
+    umami_api:
+      'Call an authorized Umami API route using its documented method, relative path, query and body. Discover the route contract before writing; use the returned saved record and ID, not invented URLs. Host applies access and confirmation rules.',
+    ask_user:
+      'Pause for a user answer when a required choice is missing. Supply a question, optionally options and whether to allow free text. Returns the user reply; it does not perform a write.',
+    open_link:
+      'Display a labeled relative Umami app link. Pass the canonical path for a saved resource; this does not create or validate the destination.',
     analyst_discover:
-      'List authorized websites, date coverage, metric capabilities, saved analyses and boards. No bulk property-value enumeration.',
+      'Start here for Analyst work. Pass no arguments for authorized websites and the capability matrix; pass websiteId for that site’s date coverage and saved resources. Use the returned operation/metric matrix and limits before previewing. No bulk property-value enumeration.',
     analyst_preview:
-      'Validate and execute an unsaved analysis definition read-only; returns provenance and completeness. Definition is the exact nested schemaVersion 1 object (source, operation, datePolicy, semanticBinding).',
+      'Read-only: validate and execute one unsaved definition after analyst_discover. Requires website source, supported operation/metric, date policy, timezone and semantic binding. Returns data with executionId, definitionHash, columns, rows and completeness; executionId is not a show_chart resultId. Saved breakdown supports sessions/events, not pageviews. For ad hoc top pages use query_breakdown and present its rows as text.',
     analyst_plan_board:
-      'Validate a proposed board bundle without mutation; returns the diff and whether confirmation is required.',
+      'Validate a proposed board without saving it. Supply its board/rows/widgets and analyses definitions referenced by widget analysisRef; include boardId and expectedRevision when planning against an existing board. Returns a diff and whether confirmation is required, not a saved board ID.',
     analyst_commit_draft:
-      "Idempotently create or revise this task's own private draft board. Widgets are {id, component:{type:'AnalysisWidget', props:{analysisRef|analysisId, visualization}}}. To revise, pass boardId + expectedRevision and keep each stable widget id; keep committed widgets by analysisId or resend them by analysisRef. Changing a committed widget requires repair.widgetId naming that widget id and may not change meaning.",
+      "Idempotently create or revise this task's own private draft board. Widgets are {id, component:{type:'AnalysisWidget', props:{analysisRef|analysisId, visualization}}}. To revise, pass boardId + expectedRevision and keep each stable widget id; keep committed widgets by analysisId or resend them by analysisRef. Changing a committed widget requires repair.widgetId naming that widget id and may not change meaning. Supply a stable operationKey for an identical retry. Returns the saved board and analysis IDs/revisions; call analyst_readback next.",
     analyst_readback:
-      'Read stored board/analysis revisions and execute saved queries to compare with intent.',
+      'Given a saved boardId, returns its current board/analysis revisions and widget execution evidence. Check it after commit before queueing visual verification; readback is not a browser render.',
     analyst_verify_render: renderQueue
-      ? 'Queue an isolated render of a saved board revision. Returns a job ID immediately, not pixels or a verification result.'
+      ? 'Queue the saved board revision by boardId after analyst_readback. Returns jobId, boardRevision and queued status, not pixels or a verdict. Wait for the background inspection result in the originating chat.'
       : 'Request an isolated render of a board revision; returns a receipt and bounded screenshots when available.',
     analyst_record_inspection: renderQueue
       ? 'Unavailable for background visual checks. Do not call this tool for queued work.'
       : 'Record screenshot observations keyed to receipt, screenshot hash and widget ID.',
     analyst_request_change:
-      'Propose an exact change to an existing board; the user must confirm before anything is applied.',
+      'Provide boardId, expectedRevision and the proposed board/analysis bundle to change an existing board. Returns the outcome of the confirmation flow; no change is applied without user confirmation.',
   };
   for (const name of active) {
     pi.registerTool({
