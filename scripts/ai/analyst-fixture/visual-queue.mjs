@@ -610,10 +610,18 @@ export async function testVisualQueue({
         await call('anonymous caller cannot read result', 'get', `${chats}/${id}`, 401),
       );
     }
+    // Overlap turns deliberately reuse the same prompt, so their automatic titles collide.
+    // Give the originating chat a unique label using its verified ID, then reopen it in the UI.
+    stage = 'labeling the originating chat for history selection';
+    const historyTitle = `Originating visual fixture ${id}`;
+    await call('label originating chat', 'patch', `${chats}/${id}`, 200, {
+      headers,
+      data: { title: historyTitle },
+    });
     stage = 'reopening the originating chat from history';
     const beforeReopen = turnRequests;
     const reopened = await open();
-    await reopened.getByRole('button', { name: title, exact: true }).click({ timeout: 15_000 });
+    await reopened.getByRole('button', { name: historyTitle, exact: true }).click({ timeout: 15_000 });
     stage = inspect
       ? 'waiting for the durable inspection message'
       : 'waiting for screenshot-ready in the reopened chat';

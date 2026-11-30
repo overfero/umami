@@ -6,6 +6,8 @@
 
 **Status:** resolved
 
+**Superseded requirement:** Ticket 03 validated the original global-limit design. The operator subsequently replaced it with one active visual verification per authenticated user across render and inspection, with no global active limit. The Docker-free integration work implements and validates the new rule; the evidence below remains historical.
+
 - [x] Exercise at least two workers against the same PostgreSQL queue and show that neither total nor per-user limits can be oversubscribed, while eligible work can progress.
 - [x] Test a configured override and invalid settings, and demonstrate safe behavior when workers fail or lose leases. Document multi-worker configuration, limits, and rollback.
 
