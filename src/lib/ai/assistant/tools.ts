@@ -98,6 +98,22 @@ type ToolInput = {
   /** Host-set when the analyst lifecycle is active for this turn; never model-selectable. */
   analyst?: boolean;
 };
+function trackingResult(path: string, base: string, data: unknown) {
+  const resource = /^\/api\/(links|pixels)(?:\/[0-9a-f-]{36})?\/?$/i.exec(path)?.[1];
+  if (!resource || !data || typeof data !== 'object') return;
+  const isLink = resource.toLowerCase() === 'links';
+  const configured = isLink ? process.env.LINKS_URL : process.env.PIXELS_URL;
+  const prefix = configured || `${base}/${isLink ? 'q' : 'p'}`;
+  const decorate = (value: unknown) => {
+    if (!value || typeof value !== 'object' || !('slug' in value)) return value;
+    const { slug } = value;
+    if (typeof slug !== 'string' || !slug || slug === '.' || slug === '..') return value;
+    return { ...value, trackingUrl: `${prefix.replace(/\/$/, '')}/${encodeURIComponent(slug)}` };
+  };
+  if ('data' in data && Array.isArray(data.data)) return { ...data, data: data.data.map(decorate) };
+  return decorate(data);
+}
+
 /** Canonical lifecycle resources: generic API writes to them would bypass task authority. */
 const LIFECYCLE_WRITE =
   /^\/api\/(boards|analyses|analyst|analyst-verifier|shares|share)(\/|$)|\/(boards|shares)(\/|$)/i;
@@ -242,9 +258,23 @@ async function execute(name: string, args: any, input: ToolInput): Promise<any> 
         isError: true,
       };
     }
+    const tracking = trackingResult(args.path, base, data);
+    if (
+      args.method === 'POST' &&
+      /^\/api\/(links|pixels)\/?$/.test(args.path) &&
+      tracking &&
+      typeof tracking === 'object' &&
+      'trackingUrl' in tracking &&
+      validLink(tracking.trackingUrl)
+    ) {
+      const label = args.path.startsWith('/api/links')
+        ? 'Open tracking link'
+        : 'Open tracking pixel';
+      interaction.emit({ type: 'link', id, label, href: tracking.trackingUrl });
+    }
     return {
       ok: true,
-      data,
+      data: tracking ?? data,
       ...(data === null || (Array.isArray(data) && !data.length) ? { empty: true } : {}),
     };
   }

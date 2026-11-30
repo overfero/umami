@@ -12,7 +12,7 @@ import {
 } from './protocol';
 import { store, summary } from './store';
 import { runAssistant } from './runtime';
-import { executeTool, Interaction } from './tools';
+import { executeTool, Interaction, validLink } from './tools';
 import { advanceTurn, clearResults, finishTurn } from './analytics/results';
 import { isAnalystEnabled, isAnalystRenderQueueEnabled } from '@/lib/analyst/flags';
 import { z } from 'zod';
@@ -42,7 +42,8 @@ type Turn = {
  */
 const TURNS = Symbol.for('umami.assistant.runningTurns');
 const shared = globalThis as typeof globalThis & { [TURNS]?: Map<string, Turn> };
-const running = (shared[TURNS] ??= new Map<string, Turn>());
+shared[TURNS] ??= new Map<string, Turn>();
+const running = shared[TURNS];
 const json = (body: unknown, status = 200) => Response.json(body, { status });
 const missing = () => json({ error: 'Chat not found' }, 404);
 const validTitle = (value: unknown): value is string =>
@@ -354,6 +355,21 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
                   );
                   // Completion evidence comes from host tool results, never the attempted phase.
                   const result = outcome.json as any;
+                  if (name === 'analyst_commit_draft' && result?.ok === true) {
+                    const boardId = z.uuid().safeParse(result.board?.id);
+                    if (boardId.success) {
+                      const href = `${process.env.BASE_PATH || ''}/boards/${boardId.data}`;
+                      if (validLink(href)) {
+                        result.boardUrl = href;
+                        interaction.emit({
+                          type: 'link',
+                          id: `saved-board-${boardId.data}`,
+                          label: 'Open saved board',
+                          href,
+                        });
+                      }
+                    }
+                  }
                   // Any other tool (e.g. a write) after readback invalidates earlier evidence.
                   if (
                     ![

@@ -39,6 +39,55 @@ describe('assistant host tools', () => {
     if (confirmed) expect(fetch.mock.calls[0][1].headers.get('authorization')).toBe('Bearer user');
     expect(events[1].state).toBe(confirmed ? 'confirmed' : 'rejected');
   });
+  it.each([
+    ['links', '/q'],
+    ['pixels', '/p'],
+  ])('returns and displays the canonical URL when creating %s', async (resource, prefix) => {
+    const events: any[] = [];
+    const interaction = new Interaction(part => events.push(part), new AbortController().signal);
+    const fetch = vi
+      .fn()
+      .mockResolvedValue(Response.json({ name: 'Kedai Demo', slug: 'kedai-demo-test' }));
+    const result = executeTool(
+      'umami_api',
+      { method: 'POST', path: `/api/${resource}` },
+      { credentials: new Headers(), interaction, fetch, analyst: true },
+    );
+    expect(interaction.reply({ kind: 'confirm', partId: events[0].id, confirmed: true })).toBe(
+      true,
+    );
+    expect(await result).toMatchObject({
+      ok: true,
+      data: { trackingUrl: `${prefix}/kedai-demo-test` },
+    });
+    expect(events.at(-1)).toMatchObject({ type: 'link', href: `${prefix}/kedai-demo-test` });
+  });
+  it('returns the configured tracking URL when reusing a listed link', async () => {
+    vi.stubEnv('LINKS_URL', 'https://go.example.test/redirect');
+    try {
+      const fetch = vi.fn().mockResolvedValue(
+        Response.json({
+          data: [{ slug: 'kedai-demo-test', url: 'https://kedai.example.test/' }],
+          count: 1,
+        }),
+      );
+      const result = await executeTool(
+        'umami_api',
+        { method: 'GET', path: '/api/links', query: { search: 'Kedai' } },
+        {
+          credentials: new Headers(),
+          interaction: new Interaction(() => {}, new AbortController().signal),
+          fetch,
+        },
+      );
+      expect(result.data.data[0]).toMatchObject({
+        url: 'https://kedai.example.test/',
+        trackingUrl: 'https://go.example.test/redirect/kedai-demo-test',
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
   it('expires confirmation without dispatch', async () => {
     const events: any[] = [];
     const interaction = new Interaction(p => events.push(p), new AbortController().signal, 1);
