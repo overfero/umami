@@ -10,6 +10,7 @@ import { startBubblewrap, validateBubblewrapRuntime, WORKER } from './bubblewrap
 import {
   LANDLOCK_WORKER,
   startLandlock,
+  startNativeManaged,
   startPlatformLandlock,
   validateLandlockCgroup,
   validateLandlockRuntime,
@@ -195,6 +196,12 @@ export function createLandlockLauncher({ runtime, cgroup } = {}) {
 export function createPlatformLandlockLauncher({ runtime } = {}) {
   const stage = validateLandlockRuntime(runtime, { platformManaged: true });
   return nativeLauncher('landlock-platform', () => startPlatformLandlock(stage, [LANDLOCK_WORKER]));
+}
+
+/** Explicit platform-only mode, with no additional OS file or network isolation. */
+export function createNativeManagedLauncher({ runtime }) {
+  const stage = validateLandlockRuntime(runtime, { nativeManaged: true });
+  return nativeLauncher('native-managed', () => startNativeManaged(stage, [LANDLOCK_WORKER]));
 }
 
 function nativeLauncher(kind, start) {

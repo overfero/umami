@@ -14,7 +14,11 @@ import {
   type RenderLease,
 } from './store';
 
-export async function runQueuedRender(job: RenderLease, shutdown: AbortSignal) {
+export async function runQueuedRender(
+  job: RenderLease,
+  shutdown: AbortSignal,
+  createVerifier = restrictedVerifier,
+) {
   const noRender = async () => {
     if (job.platformManaged) await finishRender(job, { status: 'failed' });
   };
@@ -55,7 +59,7 @@ export async function runQueuedRender(job: RenderLease, shutdown: AbortSignal) {
     return;
   }
   let canvasPaused = false;
-  const port = restrictedVerifier(authorized, true, async () => {
+  const port = createVerifier(authorized, true, async () => {
     if (canvasPaused) return;
     canvasPaused = true;
     await fixtureOverlapBarrier('canvas', job.id, signal);
@@ -130,7 +134,7 @@ function startRenderWorker(
   launcher: NonNullable<ReturnType<typeof verifierLauncher>>,
 ) {
   if (shared[workerKey]) return;
-  const platformManaged = isRestrictedLauncher(launcher, 'landlock-platform');
+  const platformManaged = isRestrictedLauncher(launcher, 'native-managed');
   shared[workerKey] = true;
   let fenced = false;
   void (async () => {

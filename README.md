@@ -25,6 +25,8 @@ A detailed getting started guide can be found at [umami.is/docs](https://umami.i
 
 ## 🛠 Installing from Source
 
+For this fork's Assistant and visual verifier, follow [Install Umami without Docker](docs/install-native.md). The application accepts only native verifier launchers.
+
 ### Requirements
 
 - A server with Node.js version 20.19+ (22 LTS recommended).

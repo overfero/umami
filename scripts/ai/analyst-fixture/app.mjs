@@ -3,7 +3,7 @@
 // automatic .env loading (and the `dotenv/config` import in next.config.ts) has nothing to
 // discover. The child receives an explicit env allowlist: no host secrets or credentials.
 // The assistant runs the synthetic-only offline provider (no live provider, no fallback), and
-// the verifier uses either the explicitly staged Linux runtime or the optional Docker launcher.
+// the verifier uses only an explicitly staged Linux runtime.
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
@@ -29,10 +29,7 @@ import {
   waitForFixtureReady,
 } from './startup.mjs';
 import { validateBubblewrapRuntime } from '../../../src/lib/analyst-verifier/bubblewrap.mjs';
-import {
-  validateLandlockRuntime,
-  validateLandlockCgroup,
-} from '../../../src/lib/analyst-verifier/landlock.mjs';
+import { validateLandlockRuntime } from '../../../src/lib/analyst-verifier/landlock.mjs';
 
 export const FIXTURE_DATABASE =
   'postgresql://ai_synthetic@127.0.0.1:25432/ai_synthetic?schema=analyst_fixture';
@@ -203,10 +200,8 @@ export function fixtureEnv({
   flagsOff = false,
   built = false,
   databaseUrl = FIXTURE_DATABASE,
-  verifierImage = undefined,
   verifierRuntime = undefined,
-  verifierCgroup = undefined,
-  platformManaged = false,
+  nativeManaged = false,
   visualQueue = false,
   renderWorker = false,
   inspect = false,
@@ -238,23 +233,11 @@ export function fixtureEnv({
           AI_OFFLINE_FIXTURE_NONCE: nonce,
           AI_PI_ROOT: piRoot,
         }),
-    ...(verifier && !flagsOff
+    ...(verifier && verifierRuntime && !flagsOff
       ? {
           AI_ANALYST_VERIFIER_ENABLED: 'true',
-          ...(verifierRuntime
-            ? {
-                AI_ANALYST_VERIFIER_LAUNCHER: platformManaged
-                  ? 'landlock-platform'
-                  : verifierCgroup
-                    ? 'landlock'
-                    : 'bubblewrap',
-                AI_ANALYST_VERIFIER_RUNTIME: verifierRuntime,
-                ...(verifierCgroup ? { AI_ANALYST_VERIFIER_CGROUP: verifierCgroup } : {}),
-              }
-            : {
-                AI_ANALYST_VERIFIER_LAUNCHER: 'docker',
-                ...(verifierImage ? { AI_ANALYST_VERIFIER_IMAGE: verifierImage } : {}),
-              }),
+          AI_ANALYST_VERIFIER_LAUNCHER: nativeManaged ? 'native-managed' : 'bubblewrap',
+          AI_ANALYST_VERIFIER_RUNTIME: verifierRuntime,
         }
       : {}),
   };
@@ -270,17 +253,11 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const visualQueue = process.env.ANALYST_FIXTURE_VISUAL_QUEUE === '1';
   const inspect = process.env.ANALYST_FIXTURE_VISUAL_INSPECTION === '1';
   const bubblewrapRuntime = process.env.ANALYST_FIXTURE_BUBBLEWRAP_RUNTIME;
-  const landlockRuntime = process.env.ANALYST_FIXTURE_LANDLOCK_RUNTIME;
-  const landlockCgroup = process.env.ANALYST_FIXTURE_LANDLOCK_CGROUP;
-  const platformRuntime = process.env.ANALYST_FIXTURE_LANDLOCK_PLATFORM_RUNTIME;
-  const platformManaged = platformRuntime !== undefined;
-  const landlock = landlockRuntime !== undefined;
-  if (
-    [platformManaged, landlock, bubblewrapRuntime !== undefined].filter(Boolean).length > 1 ||
-    (!landlock && landlockCgroup !== undefined)
-  )
-    throw new Error('Select exactly one Docker-free verifier backend');
-  const dockerFree = landlock || platformManaged || bubblewrapRuntime !== undefined;
+  const nativeRuntime = process.env.ANALYST_FIXTURE_NATIVE_RUNTIME;
+  const nativeManaged = nativeRuntime !== undefined;
+  if (nativeManaged && bubblewrapRuntime !== undefined)
+    throw new Error('Select exactly one native verifier backend');
+  const dockerFree = nativeManaged || bubblewrapRuntime !== undefined;
   if (dockerFree && (!visualQueue || !inspect))
     throw new Error('The Docker-free fixture requires the built visual queue and inspection');
   if (inspect && !visualQueue) throw new Error('The inspection fixture requires the visual queue');
@@ -289,35 +266,17 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const piRoot = process.env.AI_PI_ROOT;
   if (!piRoot && !flagsOff)
     throw new Error('AI_PI_ROOT (pinned Pi install) required for the offline turn');
-  const verifierRuntime =
-    landlock || platformManaged
-      ? validateLandlockRuntime(platformManaged ? platformRuntime : landlockRuntime, {
-          platformManaged,
-        })
-      : dockerFree
-        ? validateBubblewrapRuntime(bubblewrapRuntime)
-        : undefined;
-  const verifierCgroup = landlock ? validateLandlockCgroup(landlockCgroup) : undefined;
+  const verifierRuntime = nativeManaged
+    ? validateLandlockRuntime(nativeRuntime, { nativeManaged: true })
+    : dockerFree
+      ? validateBubblewrapRuntime(bubblewrapRuntime)
+      : undefined;
   const schemaOnly = process.env.ANALYST_FIXTURE_SCHEMA_ONLY === '1';
   if (overlapPort && (!dockerFree || !built || !inspect || schemaOnly))
     throw new Error('Two-replica proof requires native render, inspection and real migrations');
-  const verifier =
-    !!verifierRuntime ||
-    spawnSync('docker', ['image', 'inspect', 'umami-analyst-verifier:local'], { stdio: 'ignore' })
-      .status === 0;
-  if (visualQueue && !verifier) throw new Error('Missing restricted verifier fixture image');
-  let verifierImage;
-  if (visualQueue && !verifierRuntime) {
-    verifierImage = spawnSync(
-      'docker',
-      ['image', 'inspect', '--format', '{{.Id}}', 'umami-analyst-verifier:local'],
-      {
-        encoding: 'utf8',
-      },
-    ).stdout?.trim();
-    if (!/^sha256:[a-f0-9]{64}$/.test(verifierImage ?? ''))
-      throw new Error('Missing pinned restricted verifier fixture image');
-  }
+  const verifier = !!verifierRuntime;
+  if (visualQueue && !verifier)
+    throw new Error('Select a native verifier runtime for the visual queue fixture');
   const nonce = randomBytes(32).toString('hex');
   const dir = sanitizedProject(resolve('.'), nonce, { localDependencies: built });
   if (built) installFixtureDependencies(dir);
@@ -362,10 +321,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         nonce,
         piRoot,
         verifier,
-        verifierImage,
         verifierRuntime,
-        verifierCgroup,
-        platformManaged,
+        nativeManaged,
         built,
         databaseUrl,
         visualQueue,
@@ -476,11 +433,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
             startOverlapWorker,
             overlapDirectory: overlapPort ? join(dir, '.visual-overlap') : undefined,
             dockerFree,
-            backend: platformManaged
-              ? 'Landlock platform-managed'
-              : landlock
-                ? 'Landlock'
-                : 'Bubblewrap',
+            backend: nativeManaged ? 'native managed' : 'Bubblewrap',
             inspect,
           });
           // Database fault injection below needs exclusive ownership of claims in this namespace.

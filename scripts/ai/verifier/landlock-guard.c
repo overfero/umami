@@ -267,6 +267,7 @@ static int worker(int parent, const char *stage, const char *scratch, int platfo
     snprintf(fonts, sizeof(fonts), "%s/etc/fonts/landlock.conf", stage);
     snprintf(conf, sizeof(conf), "%s/etc/empty", stage);
     snprintf(browsers, sizeof(browsers), "%s/browsers", stage);
+    int plain = platform == 2;
     if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent ||
         syscall(SYS_close_range, 3U, ~0U, 0) || chdir(stage) || clearenv() ||
         setenv("HOME", scratch, 1) || setenv("TMPDIR", scratch, 1) ||
@@ -276,8 +277,8 @@ static int worker(int parent, const char *stage, const char *scratch, int platfo
         setenv("PLAYWRIGHT_BROWSERS_PATH", browsers, 1) ||
         setenv("PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS", "1", 1) || setenv("LANG", "C.UTF-8", 1) ||
         limit(RLIMIT_CORE, 0) || limit(RLIMIT_FSIZE, 64 * 1024 * 1024) || limit(RLIMIT_NOFILE, 1024) ||
-        prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || drop_caps() || filesystem(stage, scratch, node, browser) ||
-        seccomp_policy(platform)) return -1;
+        prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || drop_caps() ||
+        (!plain && (filesystem(stage, scratch, node, browser) || seccomp_policy(platform)))) return -1;
     argv[0] = node; // caller passes a writable argv vector with one reserved element
     execv(node, argv);
     return -1;
@@ -294,18 +295,20 @@ static int preflight_failed(const char *operation) {
 }
 
 int main(int argc, char **argv) {
-    int preflight = argc == 2 && (!strcmp(argv[1], "--preflight") || !strcmp(argv[1], "--preflight-platform"));
+    int plain = argc == 2 ? !strcmp(argv[1], "--preflight-native") :
+        argc >= 7 && !strcmp(argv[2], "--native-managed");
+    int preflight = argc == 2 && (plain || !strcmp(argv[1], "--preflight") || !strcmp(argv[1], "--preflight-platform"));
     if (getuid() == 0 || getuid() != geteuid() || getgid() != getegid()) {
         return preflight ? preflight_error("unprivileged uid/gid required", EPERM) : 125;
     }
-    if (abi() < 4) return preflight ? preflight_failed("Landlock ABI >= 4 required") : 125;
+    if (!plain && abi() < 4) return preflight ? preflight_failed("Landlock ABI >= 4 required") : 125;
     if (preflight) {
-        int platform = !strcmp(argv[1], "--preflight-platform");
+        int platform = plain || !strcmp(argv[1], "--preflight-platform");
         struct sigaction action = { .sa_handler = stop };
         sigemptyset(&action.sa_mask);
         if (sigaction(SIGTERM, &action, NULL) || sigaction(SIGINT, &action, NULL))
             return preflight_failed("sigaction");
-        if (prctl(PR_SET_DUMPABLE, 0)) return preflight_failed("PR_SET_DUMPABLE");
+        if (!plain && prctl(PR_SET_DUMPABLE, 0)) return preflight_failed("PR_SET_DUMPABLE");
         if (prctl(PR_SET_CHILD_SUBREAPER, 1)) return preflight_failed("PR_SET_CHILD_SUBREAPER");
         if (prctl(PR_SET_PDEATHSIG, SIGTERM)) return preflight_failed("PR_SET_PDEATHSIG");
         if (setsid() == -1) return preflight_failed("setsid");
@@ -335,6 +338,7 @@ int main(int argc, char **argv) {
             close(children);
             close(life);
         }
+        if (plain) return 0;
         const struct { uint64_t fs, net; } rights = { (1ULL << 15) - 1, 3 };
         int rules = syscall(SYS_landlock_create_ruleset, &rights, sizeof(rights), 0);
         if (rules < 0 || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
@@ -350,7 +354,7 @@ int main(int argc, char **argv) {
     if (argc < 7) return 125;
     int app = atoi(argv[1]), seconds = atoi(argv[5]);
     char *group = argv[2], *scratch = argv[3], *stage = argv[4];
-    int platform = !strcmp(group, "--platform-managed");
+    int platform = plain ? 2 : !strcmp(group, "--platform-managed");
     struct statfs cg, tmp;
     struct sigaction action = { .sa_handler = stop };
     sigemptyset(&action.sa_mask);
@@ -359,8 +363,9 @@ int main(int argc, char **argv) {
         prctl(PR_SET_PDEATHSIG, SIGTERM) || getppid() != app || prctl(PR_SET_CHILD_SUBREAPER, 1) ||
         setsid() == -1 || (!platform && (statfs(group, &cg) || cg.f_type != CGROUP2_SUPER_MAGIC)) ||
         statfs(scratch, &tmp) || tmp.f_type != TMPFS_MAGIC) return 125;
-    // Guard control/cgroup fds must never be acquired via /proc/<pid>/fd by a same-UID child.
-    if (prctl(PR_SET_DUMPABLE, 0) || syscall(SYS_close_range, 3U, ~0U, 0)) return 125;
+    // In confined modes, protect the guard's control fds from the same-UID child.
+    // Native-managed is for trusted workloads and does not provide that boundary.
+    if ((!plain && prctl(PR_SET_DUMPABLE, 0)) || syscall(SYS_close_range, 3U, ~0U, 0)) return 125;
     int move = -1, killfd = -1;
     if (platform) {
         int children = owned_children();

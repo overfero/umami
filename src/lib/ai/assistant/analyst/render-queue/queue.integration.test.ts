@@ -339,7 +339,9 @@ test.skipIf(!enabled)(
     const { createDockerLauncher, isFencedLauncher } = await import(
       '@/lib/analyst-verifier/launcher.mjs'
     );
-    const { registerIsolatedLauncher } = await import('@/lib/analyst-verifier/port.mjs');
+    const { createVerifierPort } = await import('@/lib/analyst-verifier/port.mjs');
+    const { prepareVerifierWidgets } = await import('../deps');
+    type CreateVerifier = typeof import('../deps').restrictedVerifier;
     let confirmCleanup = true;
     // Only the Docker CLI is replaced. Use real saved query preparation, the restricted dispatcher's
     // cleanup contract, and real PostgreSQL admission. Keep the daemon's absence check pending.
@@ -365,7 +367,14 @@ test.skipIf(!enabled)(
       return Object.assign(proc, { kill: () => close(null) });
     };
     const launcher = createDockerLauncher({ spawn: fakeDocker as any });
-    registerIsolatedLauncher(launcher);
+    const createVerifier: CreateVerifier = (authorize, background) =>
+      createVerifierPort({
+        enabled: true,
+        launcher,
+        authorize,
+        prepare: (scope, expected, signal) =>
+          prepareVerifierWidgets(scope, expected, signal, authorize, background),
+      }) as ReturnType<CreateVerifier>;
     const replica = worker();
     let run: ReturnType<typeof import('./worker').runQueuedRender> | undefined;
     try {
@@ -376,7 +385,7 @@ test.skipIf(!enabled)(
       // Warm the competing worker's connection before the launcher's cleanup deadline starts.
       expect(await replica.claim()).toBeNull();
       const { runQueuedRender } = await import('./worker');
-      run = runQueuedRender(job!, shutdown.signal);
+      run = runQueuedRender(job!, shutdown.signal, createVerifier);
       await Promise.race([
         cleaning.promise,
         run.then(() => {
@@ -397,7 +406,7 @@ test.skipIf(!enabled)(
       // On the next attempt the daemon cannot prove absence. Ending the worker iteration or
       // expiring its lease is not permission to free this user's slot.
       confirmCleanup = false;
-      run = runQueuedRender(next!, shutdown.signal);
+      run = runQueuedRender(next!, shutdown.signal, createVerifier);
       await expect(run).rejects.toThrow('worker_cleanup_failed');
       expect(isFencedLauncher(launcher)).toBe(true);
       expect(() => launcher.launch()).toThrow('worker_cleanup_failed');

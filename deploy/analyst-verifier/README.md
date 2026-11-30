@@ -120,8 +120,7 @@ release. Unsupported formats fail closed.
   (`canvas.mjs`) over that channel. No network proxy exists, and the browser aborts every other
   request. `createVerifierPort` accepts only branded Docker or Bubblewrap launchers; a
   `{launch, origin}` callback object yields no port.
-- Bootstrap: with `AI_ANALYST_VERIFIER_ENABLED=true` AND `AI_ANALYST_VERIFIER_LAUNCHER=docker`,
-  `deps.ts` registers the docker launcher. Both are default-off and there is no host fallback.
+- The application no longer accepts `AI_ANALYST_VERIFIER_LAUNCHER=docker`. These image and launcher files are retained for standalone regression tests. For deployment, use the [native installation guide](../../docs/install-native.md).
 - Receipt binding: `prepareVerifierWidgets` re-executes each widget's saved analysis (widget ->
   analysis from the stored board at the captured revision) with the task principal. The
   receipt must match those exact `executionId`/`definitionHash` values, and stale or foreign

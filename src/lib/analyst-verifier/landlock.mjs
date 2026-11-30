@@ -36,7 +36,10 @@ function unavailable() {
   return new Error('landlock_unavailable');
 }
 
-export function validateLandlockRuntime(runtime, { platformManaged = false } = {}) {
+export function validateLandlockRuntime(
+  runtime,
+  { platformManaged = false, nativeManaged = false } = {},
+) {
   try {
     if (process.platform !== 'linux' || process.arch !== 'x64' || !process.getuid())
       throw unavailable();
@@ -45,12 +48,22 @@ export function validateLandlockRuntime(runtime, { platformManaged = false } = {
     const stat = lstatSync(path);
     if (!stat.isFile() || !(stat.mode & 0o100)) throw unavailable();
     if (statfsSync('/dev/shm').type !== TMPFS) throw unavailable();
-    const check = spawnSync(path, [platformManaged ? '--preflight-platform' : '--preflight'], {
-      cwd: '/',
-      env: HOST_ENV,
-      stdio: 'ignore',
-      timeout: 3000,
-    });
+    const check = spawnSync(
+      path,
+      [
+        nativeManaged
+          ? '--preflight-native'
+          : platformManaged
+            ? '--preflight-platform'
+            : '--preflight',
+      ],
+      {
+        cwd: '/',
+        env: HOST_ENV,
+        stdio: 'ignore',
+        timeout: 3000,
+      },
+    );
     if (check.status !== 0) throw unavailable();
     return stage;
   } catch {
@@ -110,7 +123,11 @@ export function startPlatformLandlock(stage, command, { seconds = 45 } = {}) {
   return start(stage, null, command, seconds);
 }
 
-function start(stage, group, command, seconds) {
+export function startNativeManaged(stage, command, { seconds = 45 } = {}) {
+  return start(stage, null, command, seconds, '--native-managed');
+}
+
+function start(stage, group, command, seconds, mode = '--platform-managed') {
   let scratch;
   let proc;
   try {
@@ -121,7 +138,7 @@ function start(stage, group, command, seconds) {
       join(stage, 'landlock-guard'),
       [
         String(process.pid),
-        group ?? '--platform-managed',
+        group ?? mode,
         scratch,
         join(stage, 'root'),
         String(seconds),

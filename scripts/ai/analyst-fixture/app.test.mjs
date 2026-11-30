@@ -127,6 +127,12 @@ test('child env is an explicit allowlist with no live provider keys', () => {
   assert.equal(env.AI_OFFLINE_FIXTURE, 'analyst-synthetic-v1');
 });
 
+test('requesting a verifier without a staged runtime does not select a fallback', () => {
+  const env = fixtureEnv({ dir: '/fixture', verifier: true });
+  assert.equal(env.AI_ANALYST_VERIFIER_ENABLED, undefined);
+  assert.equal(env.AI_ANALYST_VERIFIER_LAUNCHER, undefined);
+});
+
 test('Bubblewrap fixture forwards only its explicit runtime, never a Docker image', () => {
   const env = fixtureEnv({
     dir: '/fixture',
@@ -165,7 +171,7 @@ test('Bubblewrap restart enables both independent workers without live provider 
     assert.equal(env[key], undefined);
 });
 
-test('Landlock fixture selects only the staged runtime and delegated cgroup', () => {
+test('no cgroup or legacy image settings reach the native fixture', () => {
   const env = fixtureEnv({
     dir: '/fixture',
     verifier: true,
@@ -177,27 +183,27 @@ test('Landlock fixture selects only the staged runtime and delegated cgroup', ()
     inspect: true,
     renderWorker: true,
   });
-  assert.equal(env.AI_ANALYST_VERIFIER_LAUNCHER, 'landlock');
+  assert.equal(env.AI_ANALYST_VERIFIER_LAUNCHER, 'bubblewrap');
   assert.equal(env.AI_ANALYST_VERIFIER_RUNTIME, '/stage');
-  assert.equal(env.AI_ANALYST_VERIFIER_CGROUP, '/sys/fs/cgroup/owned');
+  assert.equal(env.AI_ANALYST_VERIFIER_CGROUP, undefined);
   assert.equal(env.AI_ANALYST_VERIFIER_IMAGE, undefined);
   assert.equal(env.AI_ANALYST_INSPECTION_WORKER_ENABLED, 'true');
   assert.equal(env.AI_PROVIDER_KEY, undefined);
 });
 
-test('platform-managed Landlock fixture starts both workers without Docker or cgroup settings', () => {
+test('native managed fixture starts both workers without Docker or cgroup settings', () => {
   const env = fixtureEnv({
     dir: '/fixture',
     verifier: true,
     verifierRuntime: '/stage',
     verifierImage: 'wrong-image',
-    platformManaged: true,
+    nativeManaged: true,
     built: true,
     visualQueue: true,
     inspect: true,
     renderWorker: true,
   });
-  assert.equal(env.AI_ANALYST_VERIFIER_LAUNCHER, 'landlock-platform');
+  assert.equal(env.AI_ANALYST_VERIFIER_LAUNCHER, 'native-managed');
   assert.equal(env.AI_ANALYST_VERIFIER_RUNTIME, '/stage');
   assert.equal(env.AI_ANALYST_VERIFIER_CGROUP, undefined);
   assert.equal(env.AI_ANALYST_VERIFIER_IMAGE, undefined);

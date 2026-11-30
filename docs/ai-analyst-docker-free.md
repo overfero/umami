@@ -1,7 +1,7 @@
 # Docker-free Linux Analyst visual verification (Ticket 04)
 
 This is the Bubblewrap lane. Where new namespaces are unavailable, see the separate [Landlock + seccomp lane](ai-analyst-landlock.md).
-`bubblewrap` is an explicit, server-only launcher selection. It runs the existing verifier worker and PNG protocol; it does not enable vision, change authority checks, or turn `screenshot-ready` into inspection. Docker remains a separate, optional selection. Bubblewrap failure has no Docker, plain Chromium, setuid, or privileged fallback.
+`bubblewrap` is an explicit, server-only launcher selection. It runs the existing verifier worker and PNG protocol; it does not enable vision, change authority checks, or turn `screenshot-ready` into inspection. The application accepts only native launchers. Bubblewrap failure has no plain Chromium, setuid, or privileged fallback.
 
 ## 1. Check the host before installing or building anything
 
@@ -108,4 +108,4 @@ AI_ANALYST_RENDER_WORKER_ENABLED=true
 AI_ANALYST_INSPECTION_WORKER_ENABLED=true
 ```
 
-These are server runtime settings, not `NEXT_PUBLIC_*` values. The stage is external even for standalone deployment; do not broaden Next output tracing or ship worker dependencies in application routes. Standalone must carry its corresponding `.next/static` and public assets as usual; the source build recipe above uses `next start`. Stop admission/disable the worker flags and restart to roll back; do not change to an unisolated launcher. Switching intentionally to the optional Docker deployment is an operator action, never a fallback. See the queue runbook for retention and safe rollback. Nothing here authorizes a live deploy or live provider call.
+These are server runtime settings, not `NEXT_PUBLIC_*` values. The stage is external even for standalone deployment; do not broaden Next output tracing or ship worker dependencies in application routes. Standalone must carry its corresponding `.next/static` and public assets as usual; the source build recipe above uses `next start`. Stop admission/disable the worker flags and restart to roll back; do not change to an unisolated launcher. See the queue runbook for retention and safe rollback. Nothing here authorizes a live deploy or live provider call.

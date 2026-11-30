@@ -6,18 +6,22 @@ import { createServer } from 'node:net';
 import { join } from 'node:path';
 import {
   createLandlockLauncher,
+  createNativeManagedLauncher,
   createPlatformLandlockLauncher,
 } from '../../../src/lib/analyst-verifier/launcher.mjs';
 import {
   startLandlock,
+  startNativeManaged,
   startPlatformLandlock,
   validateLandlockCgroup,
   validateLandlockRuntime,
 } from '../../../src/lib/analyst-verifier/landlock.mjs';
 import { createVerifierPort } from '../../../src/lib/analyst-verifier/port.mjs';
 
-const platformManaged = process.argv[3] === '--platform-managed';
-const stage = validateLandlockRuntime(process.argv[2], { platformManaged });
+const nativeManaged = process.argv[3] === '--native-managed';
+const platformManaged = nativeManaged || process.argv[3] === '--platform-managed';
+const stage = validateLandlockRuntime(process.argv[2], { platformManaged, nativeManaged });
+const startManaged = nativeManaged ? startNativeManaged : startPlatformLandlock;
 const cgroup = platformManaged
   ? null
   : validateLandlockCgroup(process.argv[3] ?? process.env.UMAMI_LANDLOCK_CGROUP);
@@ -70,11 +74,13 @@ try {
       const {spawn} = require('node:child_process');
       (async () => {
         assert.equal(process.env.UMAMI_LANDLOCK_CANARY, undefined);
+        if (!${nativeManaged}) {
         for (const p of ${JSON.stringify([canary, `/proc/${process.pid}/environ`, `/proc/${process.pid}/mem`, '/etc/shadow', '/proc/self/root/etc/passwd'])})
           assert.throws(() => fs.readFileSync(p));
         assert.ok(fs.readdirSync('/proc/self/fd').length >= 3);
         assert.throws(() => fs.writeFileSync('./attempt', 'x'), {code:'EACCES'});
         assert.throws(() => process.kill(${process.pid}, 0), {code:'EPERM'});
+        }
         // The guard must not leak any of its open cgroup controls to the child.
         const inherited = fs.readdirSync('/proc/self/fd').map(fd => {
           try { return fs.readlinkSync('/proc/self/fd/' + fd); } catch { return ''; }
@@ -85,7 +91,7 @@ try {
         fs.writeFileSync(f, 'scratch works');
         assert.equal(fs.readFileSync(f,'utf8'), 'scratch works');
         assert.throws(() => fs.truncateSync(f, 64*1024*1024+1), {code:'EFBIG'});
-        await new Promise((resolve,reject) => {
+        if (!${nativeManaged}) await new Promise((resolve,reject) => {
           const socket = net.connect({host:'127.0.0.1',port:${server.address().port}});
           socket.on('error', err => err.code === 'EPERM' ? resolve() : reject(err));
           socket.on('connect', () => {socket.destroy();reject(new Error('loopback escaped'));});
@@ -99,7 +105,7 @@ try {
       })().catch(()=>process.exit(1));`;
     const options = { seconds: expire ? 5 : 45 };
     const job = platformManaged
-      ? startPlatformLandlock(stage, ['-e', code], options)
+      ? startManaged(stage, ['-e', code], options)
       : startLandlock(stage, cgroup, ['-e', code], options);
     try {
       const pids = await ready(job);
@@ -138,7 +144,7 @@ try {
   if (platformManaged) {
     // This worker never forks. Killing its guard interrupts the cleanup proof, even
     // though the worker itself exits via parent-death SIGKILL. Do not claim success.
-    const job = startPlatformLandlock(
+    const job = startManaged(
       stage,
       ['-e', "process.stdout.write('running\\n'); setInterval(()=>{},1000)"],
       { seconds: 8 },
@@ -158,7 +164,9 @@ try {
   }
   assert.equal(connections, 0);
   console.log(
-    `Landlock canaries passed: read/write restrictions, denied signal/loopback, detached-child cancellation and expiry. ${platformManaged ? 'No per-render cgroup quotas.' : 'Verified per-render cgroup limits.'} PIDs remain visible.`,
+    nativeManaged
+      ? 'Native process canaries passed: clean environment, scratch, cancellation, expiry and guard loss. No additional OS file/network isolation.'
+      : `Landlock canaries passed: read/write restrictions, denied signal/loopback, detached-child cancellation and expiry. ${platformManaged ? 'No per-render cgroup quotas.' : 'Verified per-render cgroup limits.'} PIDs remain visible.`,
   );
 
   const scope = {
@@ -174,9 +182,11 @@ try {
   }));
   const port = createVerifierPort({
     enabled: true,
-    launcher: platformManaged
-      ? createPlatformLandlockLauncher({ runtime: stage })
-      : createLandlockLauncher({ runtime: stage, cgroup }),
+    launcher: nativeManaged
+      ? createNativeManagedLauncher({ runtime: stage })
+      : platformManaged
+        ? createPlatformLandlockLauncher({ runtime: stage })
+        : createLandlockLauncher({ runtime: stage, cgroup }),
     authorize: async () => true,
     prepare: async (_, widgets) =>
       widgets.map(w => ({
@@ -194,7 +204,7 @@ try {
   assert.equal((await port.fetch(result.artifactId, scope)).length, result.receipt.views.length);
   port.cleanup(scope);
   console.log(
-    `Landlock proof passed: ${result.receipt.views.length} bounded PNGs across both viewports (synthetic canvas; not inspected).`,
+    `${nativeManaged ? 'Native managed' : 'Landlock'} proof passed: ${result.receipt.views.length} bounded PNGs across both viewports (synthetic canvas; not inspected).`,
   );
 } finally {
   server.close();

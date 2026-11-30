@@ -135,11 +135,26 @@ function resultMessage(job: InspectionLease, result: InspectionResult) {
   } satisfies AssistantMessage;
 }
 
-export function finishInspection(
+export async function finishInspection(
   job: InspectionLease,
   result: InspectionResult,
   signal: AbortSignal,
 ) {
+  // Retry only the rolled-back DB transaction, never the external provider dispatch.
+  for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted();
+    try {
+      return await settleInspection(job, result, signal);
+    } catch (error) {
+      const conflict =
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        (error.code === 'P2034' || (error.code === 'P2010' && error.meta?.code === '40001'));
+      if (!conflict || attempt >= 2) throw error;
+    }
+  }
+}
+
+function settleInspection(job: InspectionLease, result: InspectionResult, signal: AbortSignal) {
   return queueTransaction(async tx => {
     signal.throwIfAborted();
     // Lock the same task and revision rows so concurrent updates cannot slip in between

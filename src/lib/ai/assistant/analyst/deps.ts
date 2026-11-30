@@ -27,9 +27,7 @@ import {
 } from '@/lib/analyst-verifier/port.mjs';
 import {
   createBubblewrapLauncher,
-  createDockerLauncher,
-  createLandlockLauncher,
-  createPlatformLandlockLauncher,
+  createNativeManagedLauncher,
   isRestrictedLauncher,
 } from '@/lib/analyst-verifier/launcher.mjs';
 import { getUserTask } from './task';
@@ -273,28 +271,21 @@ export function verifierLauncher() {
   if (!isAnalystVerifierEnabled()) return null;
   // Trusted bootstrap only. Explicit native modes never reuse another backend's registration.
   const mode = process.env.AI_ANALYST_VERIFIER_LAUNCHER;
+  if (mode !== 'bubblewrap' && mode !== 'native-managed') return null;
+  if (mode === 'native-managed' && process.env.AI_ANALYST_VERIFIER_CGROUP !== undefined)
+    return null;
   const registered = isolatedLauncher();
-  if (mode === 'bubblewrap' || mode === 'landlock' || mode === 'landlock-platform') {
-    const cgroup = process.env.AI_ANALYST_VERIFIER_CGROUP;
-    if (mode === 'landlock-platform' && cgroup !== undefined) return null;
-    if (registered) return isRestrictedLauncher(registered, mode) ? registered : null;
-    const runtime = process.env.AI_ANALYST_VERIFIER_RUNTIME;
-    try {
-      registerIsolatedLauncher(
-        mode === 'landlock'
-          ? createLandlockLauncher({ runtime, cgroup })
-          : mode === 'landlock-platform'
-            ? createPlatformLandlockLauncher({ runtime })
-            : createBubblewrapLauncher({ runtime }),
-      );
-    } catch {
-      // No host paths/secrets in request results. Operators run the documented preflight.
-      return null;
-    }
-  } else if (!registered && mode === 'docker') {
+  if (registered) return isRestrictedLauncher(registered, mode) ? registered : null;
+  const runtime = process.env.AI_ANALYST_VERIFIER_RUNTIME;
+  try {
     registerIsolatedLauncher(
-      createDockerLauncher({ image: process.env.AI_ANALYST_VERIFIER_IMAGE }),
+      mode === 'native-managed'
+        ? createNativeManagedLauncher({ runtime })
+        : createBubblewrapLauncher({ runtime }),
     );
+  } catch {
+    // No host paths/secrets in request results. Operators run the documented preflight.
+    return null;
   }
   return isolatedLauncher();
 }
@@ -330,8 +321,7 @@ export function restrictedVerifier(
 ) {
   const launcher = verifierLauncher();
   // Platform cleanup requires durable per-user admission; never use this launcher inline.
-  if (!launcher || (!background && isRestrictedLauncher(launcher, 'landlock-platform')))
-    return null;
+  if (!launcher || (!background && isRestrictedLauncher(launcher, 'native-managed'))) return null;
   return createVerifierPort({
     enabled: true,
     launcher,

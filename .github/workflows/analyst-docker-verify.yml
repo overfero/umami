@@ -1,9 +1,6 @@
-name: Analyst Docker verification (D2 + B3)
+name: Analyst native verifier acceptance
 
-# Ad-hoc verification workflow: GitHub-hosted runners have real Docker (unlike a
-# nested-container-restricted sandbox), so this exercises the analyst lifecycle
-# acceptance targets that need an actual Docker-built verifier image:
-#   D2 full lifecycle e2e, B3 built-renderer integration e2e.
+# Database containers are CI fixtures only; the verifier runs natively.
 # Not part of normal CI; runs only on pushes to this dedicated branch.
 
 on:
@@ -12,7 +9,8 @@ on:
       - analyst-ci-verify
 
 env:
-  DATABASE_URL: "postgresql://ai_synthetic@127.0.0.1:25432/ai_synthetic?schema=public"
+  DATABASE_URL: >-
+    postgresql://ai_synthetic@127.0.0.1:25432/ai_synthetic?schema=public
   PG_BIN: "/usr/lib/postgresql/16/bin"
 
 jobs:
@@ -50,7 +48,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24.14.1
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
@@ -72,17 +70,24 @@ jobs:
 
       - name: Fixture ownership markers (postgres + clickhouse)
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client fonts-dejavu-core
           echo "PG_BIN=$(dirname "$(command -v psql)")" >> "$GITHUB_ENV"
-          psql -h 127.0.0.1 -p 25432 -U ai_synthetic -d ai_synthetic -v ON_ERROR_STOP=1 -c \
-            "create table ai_synthetic_owner (owner text); insert into ai_synthetic_owner values ('umami-ai-synthetic-r3');"
+          psql -h 127.0.0.1 -p 25432 -U ai_synthetic -d ai_synthetic \
+            -v ON_ERROR_STOP=1 <<'SQL'
+          create table ai_synthetic_owner (owner text);
+          insert into ai_synthetic_owner values ('umami-ai-synthetic-r3');
+          SQL
           curl --retry 10 --retry-delay 2 --retry-connrefused --silent --fail \
             --user ai_synthetic:synthetic-only http://127.0.0.1:28123/ping
 
       - name: A1-A3 foundation acceptance (sanity re-check)
         run: |
           pnpm exec prisma generate
-          pnpm exec vitest run src/lib/analyst src/permissions/analysis.test.ts src/queries/prisma/analysis.test.ts src/lib/boards.test.ts
+          pnpm exec vitest run src/lib/analyst \
+            src/permissions/analysis.test.ts \
+            src/queries/prisma/analysis.test.ts \
+            src/lib/boards.test.ts
           PGOPTIONS='-c timezone=America/New_York' \
             pnpm exec tsx scripts/test-analyst-api.ts --postgres
           PGOPTIONS='-c timezone=America/New_York' \
@@ -97,20 +102,21 @@ jobs:
           pnpm check:api:client
           git diff --exit-code
 
-      - name: Build restricted verifier Docker image
-        run: sh scripts/ai/verifier/build-image.sh
-
-      - name: B1-B2 verifier acceptance (sanity re-check)
-        run: |
-          node --test scripts/ai/verifier/*.test.mjs
-          PLAYWRIGHT_SKIP_WEB_SERVER=1 pnpm exec playwright test -c playwright.config.ts tests/e2e/analyst-verifier.spec.ts
-
-      - name: Sequential D2 flags-on/off and B3 with source-paired receipts
+      - name: Native worker and built-app acceptance
         timeout-minutes: 30
         run: |
+          set -o pipefail
           mkdir -p analyst-evidence
-          pnpm exec tsx scripts/ai/analyst-evals/browser-proof.ts \
-            analyst-evidence/browser.json
+          work=$(mktemp -d)
+          sh scripts/ai/verifier/setup-native.sh "$work" \
+            |& tee analyst-evidence/native-worker.log
+          export ANALYST_FIXTURE_BUILT=1 ANALYST_FIXTURE_VISUAL_QUEUE=1
+          export ANALYST_FIXTURE_VISUAL_INSPECTION=1 ANALYST_FIXTURE_PORT=3341
+          export ANALYST_FIXTURE_OVERLAP_PORT=3342
+          export ANALYST_FIXTURE_NODE_OPTIONS=--max-old-space-size=4096
+          export ANALYST_FIXTURE_NATIVE_RUNTIME="$work/runtime"
+          node scripts/ai/analyst-fixture/app.mjs \
+            |& tee analyst-evidence/native-app.log
 
       - name: Upload Playwright report
         if: always()
