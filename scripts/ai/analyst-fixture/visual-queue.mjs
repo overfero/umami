@@ -2,11 +2,16 @@
 // no remote provider and no substituted renderer. The launcher owns both server lifetimes.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { chromium, expect, request } from '@playwright/test';
 import { fixtureSchema } from '../../../src/lib/ai/fixture-database.mjs';
+import { readOverlapTurn } from './overlap-turn.mjs';
 import { completeDockerFreeEvidence } from './visual-evidence.mjs';
+
+// Must match the self-contained offline Pi provider and the owned fixture seed.
+const SYNTHETIC_SITE = 'a11a1a00-0000-4000-8000-000000000001';
 
 // Classify only the fixture's own routes. Never log URLs, headers, bodies, or console/error text.
 function assistantRequest(req, origin) {
@@ -95,7 +100,12 @@ export async function testVisualQueue({
         '-v',
         'ON_ERROR_STOP=1',
       ],
-      { input: `set search_path to ${schema};\n${statement}`, encoding: 'utf8' },
+      {
+        input: `set search_path to ${schema};\n${statement}`,
+        encoding: 'utf8',
+        timeout: 10_000,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      },
     ).trim();
   const chats = '/api/ai/assistant/chats';
   const prompt = dockerFree
@@ -151,7 +161,8 @@ export async function testVisualQueue({
     const login = await call('login as fixture owner', 'post', '/api/auth/login', 200, {
       data: { username: 'admin', password: 'umami' },
     });
-    const loginToken = (await json('reading owner login JSON', login))?.token;
+    const owner = await json('reading owner login JSON', login);
+    const loginToken = owner?.token;
     check('owner login token present', typeof loginToken === 'string' && !!loginToken, true);
     const password = await call('change fixture owner password', 'post', '/api/me/password', 200, {
       headers: { authorization: `Bearer ${loginToken}` },
@@ -321,20 +332,93 @@ export async function testVisualQueue({
       );
       check('independent token present', typeof login?.token === 'string' && !!login.token, true);
       const independentHeaders = { authorization: `Bearer ${login.token}` };
-      const enqueue = async (authority, chatId) => {
-        const res = await call('queue overlap turn', 'post', `${chats}/${chatId}/turn`, 200, {
-          data: { message: prompt },
-          headers: authority,
-          timeout: 120_000,
-        });
-        await res.dispose();
-        const jobs = await json(
-          'read overlap queue',
-          await call('poll overlap chat', 'get', `${chats}/${chatId}/visual-jobs`, 200, {
-            headers: authority,
-          }),
+      check(
+        'distinct authenticated overlap principals',
+        [owner?.user?.id, login?.user?.id].every(
+          value => typeof value === 'string' && uuid.test(value),
+        ) && owner.user.id !== login.user.id,
+        true,
+      );
+      // Analyst discovery lists owned and team-member websites, even for instance admins.
+      // Give both principals team access to the exact seeded website in this owned namespace.
+      stage = 'granting team access to the seeded site in the owned fixture';
+      const team = randomUUID();
+      const granted =
+        sql(`BEGIN;
+        INSERT INTO team (team_id, name) VALUES ('${team}'::uuid, 'Synthetic visual overlap');
+        INSERT INTO team_user (team_user_id, team_id, user_id, role) VALUES
+          ('${randomUUID()}'::uuid, '${team}'::uuid, '${owner.user.id}'::uuid, 'team-owner'),
+          ('${randomUUID()}'::uuid, '${team}'::uuid, '${login.user.id}'::uuid, 'team-member');
+        WITH moved AS (
+          UPDATE website SET user_id = NULL, team_id = '${team}'::uuid
+          WHERE website_id = '${SYNTHETIC_SITE}'::uuid AND user_id = '${owner.user.id}'::uuid
+            AND team_id IS NULL AND domain = 'synthetic.invalid'
+          RETURNING 1
+        ) SELECT count(*) FROM moved;
+        COMMIT;`)
+          .split('\n')
+          .at(-2) === '1';
+      check('exactly one synthetic site granted to the team', granted, true);
+      for (const [principal, authority] of [
+        ['same user', headers],
+        ['independent user', independentHeaders],
+      ]) {
+        const list = await json(
+          `read website visibility for ${principal}`,
+          await call(
+            `list discoverable websites for ${principal}`,
+            'get',
+            '/api/websites?includeTeams=true',
+            200,
+            { headers: authority },
+          ),
         );
-        check('one queued overlap job', jobSummary(jobs), {
+        check(
+          `seeded website discoverable for ${principal}`,
+          Array.isArray(list?.data) && list.data.some(site => site?.id === SYNTHETIC_SITE),
+          true,
+        );
+        await call(
+          `authorize direct seeded website read for ${principal}`,
+          'get',
+          `/api/websites/${SYNTHETIC_SITE}`,
+          200,
+          { headers: authority },
+        );
+      }
+      const enqueue = async (principal, authority, chatId) => {
+        stage = `consume overlap turn SSE for ${principal}`;
+        const res = await fetch(`${origin}${chats}/${chatId}/turn`, {
+          method: 'POST',
+          redirect: 'error',
+          cache: 'no-store',
+          signal: AbortSignal.timeout(120_000),
+          headers: {
+            ...authority,
+            accept: 'text/event-stream',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ message: prompt }),
+        });
+        if (res.status !== 200) await res.body?.cancel().catch(() => undefined);
+        check(`overlap turn HTTP status for ${principal}`, res.status, 200);
+        const turn = await readOverlapTurn(res, chatId);
+        // Never put job IDs, provider text, request headers or tool payloads into diagnostics.
+        check(
+          `completed overlap turn queued work for ${principal}`,
+          turn.ok ? { ok: true } : turn,
+          { ok: true },
+        );
+        const poll = await call(
+          `poll overlap chat for ${principal}`,
+          'get',
+          `${chats}/${chatId}/visual-jobs`,
+          200,
+          { headers: authority },
+        );
+        checkPrivate(`overlap poll cache policy for ${principal}`, poll);
+        const jobs = await json(`read overlap queue for ${principal}`, poll);
+        check(`one matching queued overlap job for ${principal}`, jobSummary(jobs, turn.jobId), {
           count: 1,
           status: 'queued',
           idValid: true,
@@ -363,9 +447,22 @@ export async function testVisualQueue({
         true,
       );
       overlap = {
-        same: await enqueue(headers, sameChat.id),
-        independent: await enqueue(independentHeaders, otherChat.id),
+        same: await enqueue('same user', headers, sameChat.id),
+        independent: await enqueue('independent user', independentHeaders, otherChat.id),
       };
+      const scope = sql(`SELECT
+          (first.user_id = same.user_id AND first.user_id <> independent.user_id)::text || ':' ||
+          (first.chat_id <> same.chat_id AND first.board_id <> same.board_id)::text
+        FROM analyst_render_job first, analyst_render_job same, analyst_render_job independent
+        WHERE first.id = '${jobId}'::uuid AND same.id = '${overlap.same.job}'::uuid
+          AND independent.id = '${overlap.independent.job}'::uuid;`)
+        .split('\n')
+        .at(-1);
+      check(
+        'overlap jobs bind two users and distinct same-user chats and boards',
+        scope === 'true:true',
+        true,
+      );
       for (const job of [jobId, overlap.independent.job])
         writeFileSync(join(overlapDirectory, `${job}.hold`), '', { mode: 0o600 });
     }
@@ -404,10 +501,11 @@ export async function testVisualQueue({
       stage = 'wait for two native replicas at the private canvas gates';
       try {
         await arrived('canvas');
+        const pids = jobs.map(job => readFileSync(at(job, 'canvas'), 'utf8'));
         check(
           'different app processes handle distinct users',
-          new Set(jobs.map(job => readFileSync(at(job, 'canvas'), 'utf8'))).size,
-          2,
+          pids.every(pid => /^[1-9]\d*$/.test(pid)) && new Set(pids).size === 2,
+          true,
         );
         check('two distinct users rendering; same user queued', statuses(), [
           'rendering',
