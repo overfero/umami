@@ -55,6 +55,7 @@ export class ImageToolResult {
   constructor(
     readonly json: unknown,
     readonly images: { mime: string; data: string; hash: string }[],
+    readonly onDelivered?: () => void,
   ) {}
 }
 export interface RuntimeOptions {
@@ -359,6 +360,7 @@ export async function runAssistantProcess(input: RuntimeInput, options: RuntimeO
         let acknowledged = false;
         let settled = false;
         let messageIndex = 0;
+        let acknowledgeRender: (() => void) | undefined;
         let tools = 0;
         let bridges = 0;
         let bytes = 0;
@@ -469,6 +471,15 @@ export async function runAssistantProcess(input: RuntimeInput, options: RuntimeO
           } else if (value.type === 'tool_execution_end') {
             const part = toolParts.get(value.toolCallId);
             if (!part) throw new Error('Unknown tool completion');
+            if (part.name === 'analyst_verify_render' && acknowledgeRender) {
+              if (
+                !value.isError &&
+                Array.isArray(value.result?.content) &&
+                value.result.content.some((block: { type?: string }) => block?.type === 'image')
+              )
+                acknowledgeRender();
+              acknowledgeRender = undefined;
+            }
             input.emit({
               type: 'part',
               part: {
@@ -517,6 +528,7 @@ export async function runAssistantProcess(input: RuntimeInput, options: RuntimeO
                         images: result.images.map(i => ({ mimeType: i.mime, data: i.data })),
                       }),
                     });
+                    acknowledgeRender = result.onDelivered;
                   } else
                     send({
                       type: 'extension_ui_response',

@@ -186,7 +186,7 @@ try {
     id: `w${i + 1}`,
     definitionHash: 'c'.repeat(64),
   }));
-  const port = createVerifierPort({
+  const options = {
     enabled: true,
     launcher:
       nativeManaged || nativeDirect
@@ -203,7 +203,90 @@ try {
         columns: [{ key: 'value', label: 'Pageviews' }],
         rows: [{ value: 42 }],
       })),
-  });
+  };
+  if (nativeDirect) {
+    // Browser render has completed and the worker is waiting on its last artifact read.
+    // Withhold that authorization reply, then cancel; the worker must still close cleanly.
+    const abort = new AbortController();
+    let markInterrupted;
+    const interruptedAtRead = new Promise(resolve => {
+      markInterrupted = resolve;
+    });
+    let authorizations = 0;
+    const interrupted = createVerifierPort({
+      ...options,
+      authorize: async () => {
+        if (++authorizations === normalAuthorizationCount - 2) {
+          markInterrupted();
+          return new Promise(() => {});
+        }
+        return true;
+      },
+    });
+    const checkCancellation = async () => {
+      await assert.rejects(interrupted.render({ scope, expectedWidgets, signal: abort.signal }), {
+        message: 'cancelled_or_timeout',
+      });
+      assert.equal(abort.signal.aborted, true);
+    };
+    let normalAuthorizationCount = 0;
+    const baseline = createVerifierPort({
+      ...options,
+      authorize: async () => {
+        normalAuthorizationCount++;
+        return true;
+      },
+    });
+    await baseline.render({ scope, expectedWidgets });
+    baseline.cleanup(scope);
+    const cancelled = checkCancellation();
+    const peerScope = { ...scope, userId: 'peer' };
+    let markPeer;
+    const peerStarted = new Promise(resolve => {
+      markPeer = resolve;
+    });
+    let releasePeer;
+    const peerCanFinish = new Promise(resolve => {
+      releasePeer = resolve;
+    });
+    let peerAuthorizations = 0;
+    const peer = createVerifierPort({
+      ...options,
+      authorize: async () => {
+        if (++peerAuthorizations === normalAuthorizationCount - 2) {
+          markPeer();
+          await peerCanFinish;
+        }
+        return true;
+      },
+    });
+    const completedPeer = peer.render({ scope: peerScope, expectedWidgets });
+    // Attach rejection handlers immediately even if an assertion fails before the barriers.
+    void completedPeer.catch(() => undefined);
+    void cancelled.catch(() => undefined);
+    const timer = setTimeout(() => abort.abort(), 15_000);
+    try {
+      await Promise.race([
+        Promise.all([interruptedAtRead, peerStarted]),
+        cancelled.then(() => {
+          throw new Error('Native render did not reach both cancellation barriers');
+        }),
+      ]);
+      abort.abort();
+      await cancelled;
+    } finally {
+      clearTimeout(timer);
+      abort.abort();
+      releasePeer();
+    }
+    const peerResult = await completedPeer;
+    assert.ok((await peer.fetch(peerResult.artifactId, peerScope)).length > 0);
+    peer.cleanup(peerScope);
+    console.log(
+      'Native cancellation terminated only its own Chromium; the concurrent peer rendered.',
+    );
+  }
+  const port = createVerifierPort(options);
   const result = await port.render({ scope, expectedWidgets });
   assert.equal(result.receipt.status, 'rendered_not_inspected');
   assert.deepEqual(new Set(result.receipt.views.map(v => v.viewport.width)), new Set([1440, 390]));

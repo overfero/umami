@@ -34,7 +34,7 @@ export function claimInspection() {
             AND NOT (s.phase = 'handoff' AND s.job_id = candidate_job.id))
         ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED)
       UPDATE analyst_render_job job SET inspection_token = ${token}::uuid,
-        inspection_until = clock_timestamp() + interval '60 seconds',
+        inspection_until = clock_timestamp() + interval '95 seconds',
         inspection_attempts = inspection_attempts + 1
       FROM candidate WHERE job.id = candidate.id
       RETURNING job.id, user_id, chat_id, task_id, board_id, board_revision, analysis_revisions,
@@ -78,14 +78,14 @@ export function startInspectionDispatch(job: InspectionLease) {
   return queueTransaction(tx =>
     tx.$executeRaw(Prisma.sql`
     UPDATE analyst_render_job SET inspection_dispatched = true
-    WHERE ${eligible(job, 30)} AND NOT inspection_dispatched AND NOT ${job.settlementOnly}`),
+    WHERE ${eligible(job, 65)} AND NOT inspection_dispatched AND NOT ${job.settlementOnly}`),
   );
 }
 
 export function ownsDispatchedInspection(job: InspectionLease) {
   return queueTransaction(async tx => {
     const [row] = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
-      SELECT id FROM analyst_render_job WHERE ${eligible(job, 27)} AND inspection_dispatched`);
+      SELECT id FROM analyst_render_job WHERE ${eligible(job, 62)} AND inspection_dispatched`);
     return !!row;
   });
 }

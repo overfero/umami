@@ -25,12 +25,16 @@ export async function runQueuedRender(
   };
   if (shutdown.aborted) return noRender();
   const started = performance.now();
-  const leaseMs = (await remainingRenderLeaseMs(job)) - (performance.now() - started);
+  const lease = await remainingRenderLeaseMs(job, { forRender: true });
+  const elapsed = performance.now() - started;
+  const leaseMs = lease - elapsed;
   // Leave room for the container's independent 45s lifetime even if Docker cleanup fails.
   // Subtract time spent reading the DB conservatively; replica wall clocks need not agree.
-  const remaining = Math.floor(Math.min(job.platformManaged ? 60_000 : 90_000, leaseMs - 50_000));
+  const remaining = Math.floor(job.platformManaged ? leaseMs : Math.min(90_000, leaseMs - 50_000));
   if (remaining <= 0 || shutdown.aborted) return noRender();
-  const signal = AbortSignal.any([shutdown, AbortSignal.timeout(remaining)]);
+  const timeout = AbortSignal.timeout(remaining);
+  const revoked = new AbortController();
+  const signal = AbortSignal.any([shutdown, timeout, revoked.signal]);
   const scope = {
     userId: job.userId,
     taskId: job.taskId,
@@ -56,7 +60,8 @@ export async function runQueuedRender(
     return checking;
   };
   if (!(await authorized())) {
-    if (job.platformManaged || !signal.aborted) await finishRender(job, { status: 'stale' });
+    if (job.platformManaged || !signal.aborted)
+      await finishRender(job, { status: timeout.aborted ? 'failed' : 'stale' });
     return;
   }
   let canvasPaused = false;
@@ -77,6 +82,19 @@ export async function runQueuedRender(
   }
   let artifactId: string | undefined;
   let result: Parameters<typeof finishRender>[1];
+  // Explicit Stop revokes the persisted task. Also observe it while Chromium is busy
+  // and is not asking the host to authorize canvas or artifact reads.
+  const checkRevocation = job.platformManaged
+    ? setInterval(() => {
+        void authorized().then(
+          allowed => {
+            if (!allowed) revoked.abort();
+          },
+          () => revoked.abort(),
+        );
+      }, 1000)
+    : undefined;
+  checkRevocation?.unref();
   try {
     const rendered = await port.render({
       scope,
@@ -103,11 +121,22 @@ export async function runQueuedRender(
     }
     result = { status: 'failed' };
   } finally {
+    clearInterval(checkRevocation);
     if (artifactId) port.discard(artifactId);
     port.cleanup(scope);
   }
-  const current = !shutdown.aborted && (await currentRenderTarget(job, AbortSignal.timeout(6500)));
-  if (shutdown.aborted) {
+  if (job.platformManaged && timeout.aborted) {
+    await finishRender(job, { status: 'failed' });
+    return;
+  }
+  const authoritySignal = AbortSignal.any([signal, AbortSignal.timeout(6500)]);
+  const current =
+    !signal.aborted &&
+    (await currentRenderTarget(job, authoritySignal).catch(error => {
+      if (!authoritySignal.aborted) throw error;
+      return false;
+    }));
+  if (shutdown.aborted || (job.platformManaged && timeout.aborted)) {
     await finishRender(job, { status: 'failed' });
     return;
   }

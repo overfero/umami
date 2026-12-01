@@ -51,10 +51,11 @@ export async function deliverAssistantRender(
   if (!request || !(await currentRenderTarget(request, signal))) return null;
   const artifact = await takeAssistantRender(userId, chatId, id, signal);
   if (!artifact) return null;
-  const release = () => releaseAssistantRender(userId, id, artifact.token);
+  const release = (delivered: boolean) =>
+    releaseAssistantRender(userId, id, artifact.token, delivered);
   try {
     if (!(await currentRenderTarget(artifact, signal))) {
-      await release();
+      await release(false);
       return null;
     }
     signal.throwIfAborted();
@@ -65,7 +66,7 @@ export async function deliverAssistantRender(
     }));
     return { receipt: artifact.evidence.receipt, images, release };
   } catch (error) {
-    await release().catch(() => undefined);
+    await release(false).catch(() => undefined);
     throw error;
   }
 }

@@ -1,6 +1,7 @@
 // Runs INSIDE the network-less verifier container (see src/lib/analyst-verifier/launcher.mjs).
 // Protocol: JSON lines on stdin/stdout only. The browser never opens a socket: every canvas
 // request is fulfilled through the host over this channel; anything else is aborted in-browser.
+import childProcess from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { chromium } from 'playwright-core';
 import { renderJob } from '../../../src/lib/analyst-verifier/worker.mjs';
@@ -29,19 +30,83 @@ async function finish(message) {
   });
 }
 const waiting = new Map();
+const controller = new AbortController();
+const cancelled = () => new Error('cancelled_or_timeout');
+controller.signal.addEventListener(
+  'abort',
+  () => {
+    for (const { reject } of waiting.values()) reject(cancelled());
+    waiting.clear();
+  },
+  { once: true },
+);
 let sequence = 0;
 const request = (type, payload) =>
-  new Promise(resolve => {
+  new Promise((resolve, reject) => {
+    if (controller.signal.aborted) return reject(cancelled());
     const id = ++sequence;
-    waiting.set(id, resolve);
+    waiting.set(id, { resolve, reject });
     send({ type, id, ...payload });
   });
 const authorize = async scope => (await request('authorize', { scope })).allowed === true;
 const transport = async ({ method, path, body }) => request('http', { method, path, body });
 
-const controller = new AbortController();
 let used = false;
 let browser;
+let browserProcess;
+let launched;
+let killingBrowser;
+
+function killOwnedBrowser() {
+  if (!killingBrowser && launched) {
+    if (!launched.closed) {
+      try {
+        process.kill(-launched.child.pid, 'SIGKILL');
+      } catch (error) {
+        if (error.code !== 'ESRCH') return Promise.reject(error);
+      }
+    }
+    killingBrowser = launched.done;
+  }
+  return killingBrowser;
+}
+
+async function launchNative() {
+  // Dedicated one-job process, with Playwright pinned in the staged runtime. Capture its
+  // actual detached Chromium child synchronously at spawn, before the pipe handshake.
+  const spawn = childProcess.spawn;
+  childProcess.spawn = function (file, args, options) {
+    if (!options?.detached || !args.includes('--remote-debugging-pipe'))
+      return spawn.call(this, file, args, options);
+    if (controller.signal.aborted || launched) throw cancelled();
+    const child = spawn.call(this, file, args, options);
+    if (!child.pid) return child;
+    const attempt = { child, closed: false };
+    attempt.done = new Promise(resolve =>
+      child.once('close', () => {
+        attempt.closed = true;
+        resolve();
+      }),
+    );
+    launched = attempt;
+    return child;
+  };
+  try {
+    return await chromium.launch({ headless: true, timeout: deadline });
+  } finally {
+    childProcess.spawn = spawn;
+  }
+}
+
+// The pinned in-process Playwright launcher owns only this job's Chromium process group.
+// Start teardown immediately on cancellation, even if normal close is already pending.
+controller.signal.addEventListener(
+  'abort',
+  () => {
+    void killOwnedBrowser()?.catch(() => undefined);
+  },
+  { once: true },
+);
 // Host death can leave a Docker attach request's stdin in an ambiguous state. Keep an
 // independent container wall-clock limit, including launch and browser shutdown.
 const native = process.env.UMAMI_NATIVE_RENDER_WORKER === '1';
@@ -58,16 +123,26 @@ createInterface({ input: process.stdin }).on('line', async line => {
     process.exit(1);
   }
   if (message.type === 'authority' || message.type === 'http') {
-    waiting.get(message.id)?.(message);
+    waiting.get(message.id)?.resolve(message);
     waiting.delete(message.id);
     return;
   }
   if (message.type === 'cancel') return controller.abort();
   if (message.type !== 'job' || used) return;
   used = true;
+  let response;
   try {
-    browser = await chromium.launch({ headless: true, ...(native ? { timeout: deadline } : {}) });
-    if (controller.signal.aborted) throw new Error('cancelled_or_timeout');
+    browser = native ? await launchNative() : await chromium.launch({ headless: true });
+    if (native) {
+      // Version-pinned Playwright internal: use the owning process handle without launching
+      // a discovery or WebSocket listener. Setup proof must pass after any Playwright upgrade.
+      browserProcess = browser._connection?.toImpl?.(browser)?.options?.browserProcess;
+      if (!launched || typeof browserProcess?.close !== 'function') {
+        await browser.close();
+        process.exit(1);
+      }
+    }
+    if (controller.signal.aborted) throw cancelled();
     const artifacts = createArtifactStore({ authorize });
     const result = await renderJob({
       browser,
@@ -82,31 +157,49 @@ createInterface({ input: process.stdin }).on('line', async line => {
       transport,
     });
     const images = await artifacts.get(result.artifactId, message.scope);
-    await browser.close();
-    await finish({
+    response = {
       type: 'result',
       receipt: result.receipt,
       images: images.map(image => ({ mime: image.mime, data: image.bytes.toString('base64') })),
-    });
+    };
   } catch (error) {
+    if (native && !browserProcess && !launched) process.exit(1);
+    const code = [
+      'browser_errors',
+      'browser_crashed',
+      'clipped_canvas',
+      'incomplete_coverage',
+      'incomplete_receipt',
+      'cancelled_or_timeout',
+    ].includes(error?.message)
+      ? error.message
+      : 'render_unavailable';
+    response = { type: 'failure', code };
+  } finally {
     try {
-      // In direct mode, a launch failure is not proof that no child was spawned.
-      if (native && !browser) process.exit(1);
-      await browser?.close();
-      const code = [
-        'browser_errors',
-        'browser_crashed',
-        'clipped_canvas',
-        'incomplete_coverage',
-        'incomplete_receipt',
-        'cancelled_or_timeout',
-      ].includes(error?.message)
-        ? error.message
-        : 'render_unavailable';
-      await finish({ type: 'failure', code });
+      if (browserProcess) {
+        if (controller.signal.aborted) await killOwnedBrowser();
+        else {
+          try {
+            await browserProcess.close();
+          } catch {
+            await killOwnedBrowser();
+          }
+          await killingBrowser;
+        }
+      } else if (native) {
+        await killOwnedBrowser();
+      } else {
+        await browser?.close();
+      }
     } catch {
       process.exit(1);
     }
+  }
+  try {
+    await finish(response);
+  } catch {
+    process.exit(1);
   }
   process.exit(0);
 });

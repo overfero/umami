@@ -27,7 +27,7 @@ export async function runQueuedInspection(
   try {
     if (shutdown.aborted || !enabled()) return;
     // PostgreSQL fences remaining lease/work time; local elapsed time is bounded independently.
-    const signal = AbortSignal.any([shutdown, AbortSignal.timeout(40_000)]);
+    const signal = AbortSignal.any([shutdown, AbortSignal.timeout(75_000)]);
     let result: InspectionResult;
     if (!(await currentRenderTarget(job, signal))) result = { status: 'stale' };
     else if (job.settlementOnly) result = { status: 'inspection-failed' };
@@ -70,7 +70,7 @@ async function inspect(
   if (!(await startInspectionDispatch(job))) return stale;
   if (!(await currentRenderTarget(job, signal))) return stale;
   if (!(await ownsDispatchedInspection(job))) return stale;
-  const providerSignal = AbortSignal.any([signal, AbortSignal.timeout(25_000)]);
+  const providerSignal = AbortSignal.any([signal, AbortSignal.timeout(60_000)]);
   try {
     if (!enabled()) return stale;
     providerSignal.throwIfAborted();

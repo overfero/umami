@@ -45,6 +45,14 @@ export async function renderJob({
   const deadline = AbortSignal.timeout(timeoutMs);
   const abort = AbortSignal.any([deadline, ...(signal ? [signal] : [])]);
   let context;
+  let closing;
+  const closeContext = () => {
+    if (context)
+      closing ??= context.close().catch(error => {
+        if (!abort.aborted) throw error;
+      });
+    return closing;
+  };
   let failPage;
   const pageFailed = new Promise((_, reject) => {
     failPage = reject;
@@ -53,7 +61,7 @@ export async function renderJob({
   let cancel;
   const stopped = new Promise((_, reject) => {
     cancel = () => {
-      void context?.close();
+      void closeContext();
       reject(new Error('cancelled_or_timeout'));
     };
     abort.addEventListener('abort', cancel, { once: true });
@@ -63,7 +71,7 @@ export async function renderJob({
     if (!(await authorize(scope))) throw new Error('revoked');
     context = await browser.newContext({ serviceWorkers: 'block', acceptDownloads: false });
     if (abort.aborted) {
-      await context.close();
+      await closeContext();
       throw new Error('cancelled_or_timeout');
     }
     await context.route('**/*', route => {
@@ -252,6 +260,6 @@ export async function renderJob({
     throw error;
   } finally {
     abort.removeEventListener('abort', cancel);
-    await context?.close();
+    await closeContext();
   }
 }

@@ -11,6 +11,8 @@ import type { VisualJobStatus } from '../../protocol';
 const MAX_JOBS = 64;
 const MAX_USER_JOBS = 8;
 const RENDER_LEASE_SECONDS = 150;
+const NATIVE_RENDER_SECONDS = 60;
+const nativeRenderCutoff = Prisma.sql`lease_until - ${RENDER_LEASE_SECONDS - NATIVE_RENDER_SECONDS}::int * interval '1 second'`;
 const LOCK = 1201484133;
 const dbKey = Symbol.for('umami.analystRenderQueue.db');
 const shared = globalThis as typeof globalThis & { [dbKey]?: PrismaClient };
@@ -114,6 +116,9 @@ async function sweep(tx: Prisma.TransactionClient) {
          AND slot.lease_token = analyst_render_job.lease_token
          AND (slot.cleanup_required OR slot.lease_until > transaction_timestamp()))`;
   await sweepInspection(tx);
+  await tx.$executeRaw`UPDATE analyst_render_job j SET status = 'failed'
+    WHERE j.status = 'delivery-pending' AND NOT EXISTS (SELECT 1 FROM analyst_render_slot s
+      WHERE s.job_id = j.id AND s.phase = 'inspect' AND s.lease_until > transaction_timestamp())`;
   // An expired inspection can be recovered without permitting a competing render in the gap.
   await tx.$executeRaw`UPDATE analyst_render_slot s SET phase = 'handoff',
     lease_until = LEAST(j.artifact_until, j.deadline_at, j.retain_until)
@@ -156,6 +161,20 @@ export function maintainInspectionQueue() {
       WHERE status = 'screenshot-ready'
         AND (artifact_until <= clock_timestamp() OR deadline_at <= clock_timestamp())`;
     await sweepInspection(tx);
+  });
+}
+
+export function cancelDisconnectedRenderTask(scope: TaskScope) {
+  return transaction(async tx => {
+    // Same lock as enqueue: whichever transaction commits first determines whether work survives.
+    await tx.$queryRaw(Prisma.sql`SELECT id FROM analyst_task WHERE id = ${scope.taskId}::uuid
+      AND chat_id = ${scope.chatId}::uuid AND user_id = ${scope.userId}::uuid FOR UPDATE`);
+    return tx.$executeRaw(Prisma.sql`UPDATE analyst_task task SET status = 'cancelled', paused_at = NULL,
+      updated_at = clock_timestamp()
+      WHERE task.id = ${scope.taskId}::uuid AND task.chat_id = ${scope.chatId}::uuid
+        AND task.user_id = ${scope.userId}::uuid AND task.status IN ('running', 'awaiting_user', 'blocked')
+        AND NOT EXISTS (SELECT 1 FROM analyst_render_job j WHERE j.task_id = task.id
+          AND j.chat_id = task.chat_id AND j.user_id = task.user_id)`);
   });
 }
 
@@ -233,10 +252,10 @@ const fenced = (job: RenderLease) => Prisma.sql`
     AND slot.lease_until > clock_timestamp())`;
 
 // Use the database clock for the worker's remaining lease budget, not a replica's wall clock.
-export function remainingRenderLeaseMs(job: RenderLease) {
+export function remainingRenderLeaseMs(job: RenderLease, { forRender = false } = {}) {
   return transaction(async tx => {
     const [row] = await tx.$queryRaw<{ remaining: number }[]>`
-      SELECT floor(extract(epoch FROM (lease_until - clock_timestamp())) * 1000)::int AS remaining
+      SELECT floor(extract(epoch FROM (${forRender && job.platformManaged ? nativeRenderCutoff : Prisma.sql`lease_until`} - clock_timestamp())) * 1000)::int AS remaining
       FROM analyst_render_job WHERE ${fenced(job)} AND deadline_at > clock_timestamp()
         AND user_id = ${job.userId}::uuid AND chat_id = ${job.chatId}::uuid AND task_id = ${job.taskId}::uuid`;
     return Math.max(0, row?.remaining ?? 0);
@@ -318,6 +337,7 @@ export function finishRender(
         artifact_until = clock_timestamp() + CASE WHEN assistant_delivery THEN interval '60 seconds' ELSE interval '15 minutes' END,
         lease_token = NULL, lease_until = NULL
         WHERE ${fenced(job)} AND deadline_at > clock_timestamp()
+        AND (${!job.platformManaged} OR ${nativeRenderCutoff} > clock_timestamp())
         AND EXISTS (SELECT 1 FROM analyst_task task JOIN ai_chat chat ON chat.chat_id = task.chat_id
           WHERE task.id = ${job.taskId}::uuid AND task.chat_id = ${job.chatId}::uuid
             AND task.user_id = ${job.userId}::uuid AND chat.user_id = task.user_id
@@ -340,7 +360,9 @@ export function finishRender(
     if (rows.length) {
       const status = result.status === 'screenshot-ready' ? 'stale' : result.status;
       published = await tx.$executeRaw(Prisma.sql`
-        UPDATE analyst_render_job SET status = ${status}, lease_token = NULL, lease_until = NULL
+        UPDATE analyst_render_job SET status = CASE
+          WHEN ${job.platformManaged} AND ${nativeRenderCutoff} <= clock_timestamp() THEN 'failed'
+          ELSE ${status} END, lease_token = NULL, lease_until = NULL
         WHERE ${fenced(job)}`);
     }
     // Cleanup is confirmed, but there is nothing to hand off. Release only this exact
@@ -362,9 +384,9 @@ export function listChatRenders(userId: string, chatId: string, enabled: boolean
     const rows = await tx.$queryRaw<Row[]>`
       SELECT id, user_id, chat_id, task_id, board_id, board_revision, analysis_revisions, expected_widgets,
         CASE WHEN (status = 'screenshot-ready' AND inspection_until > clock_timestamp()) OR
-          (status = 'rendered' AND EXISTS (SELECT 1 FROM analyst_render_slot s
+          (status = 'delivery-pending' AND EXISTS (SELECT 1 FROM analyst_render_slot s
             WHERE s.job_id = analyst_render_job.id AND s.phase = 'inspect' AND s.lease_until > clock_timestamp()))
-          THEN 'inspecting' ELSE status END AS status,
+          THEN 'inspecting' WHEN status = 'delivery-pending' THEN 'failed' ELSE status END AS status,
         CASE
           WHEN status = 'screenshot-ready' THEN artifact_until <= clock_timestamp() OR
             deadline_at <= clock_timestamp()
@@ -410,9 +432,9 @@ export function currentEvidenceStatus(userId: string, chatId: string, id: string
   return transaction(async tx => {
     const [row] = await tx.$queryRaw<{ status: VisualJobStatus }[]>(Prisma.sql`
       SELECT CASE WHEN (status = 'screenshot-ready' AND inspection_until > clock_timestamp()) OR
-        (status = 'rendered' AND EXISTS (SELECT 1 FROM analyst_render_slot s
+        (status = 'delivery-pending' AND EXISTS (SELECT 1 FROM analyst_render_slot s
           WHERE s.job_id = analyst_render_job.id AND s.phase = 'inspect' AND s.lease_until > clock_timestamp()))
-        THEN 'inspecting' ELSE status END AS status
+        THEN 'inspecting' WHEN status = 'delivery-pending' THEN 'failed' ELSE status END AS status
       FROM analyst_render_job WHERE id = ${id}::uuid AND user_id = ${userId}::uuid
         AND chat_id = ${chatId}::uuid AND retain_until > clock_timestamp()
         AND (status <> 'screenshot-ready' OR (artifact_until > clock_timestamp()
@@ -449,7 +471,7 @@ export function takeAssistantRender(
         AND lease_until > clock_timestamp() FOR UPDATE`;
     signal.throwIfAborted();
     if (!slot) return null;
-    await tx.$executeRaw(Prisma.sql`UPDATE analyst_render_job SET status = 'rendered', receipt = NULL,
+    await tx.$executeRaw(Prisma.sql`UPDATE analyst_render_job SET status = 'delivery-pending', receipt = NULL,
       pixels = NULL, artifact_until = NULL WHERE id = ${id}::uuid`);
     // Retain the user's admission while the model consumes the images in this bounded turn.
     await tx.$executeRaw(Prisma.sql`UPDATE analyst_render_slot SET phase = 'inspect',
@@ -464,11 +486,22 @@ export function takeAssistantRender(
   });
 }
 
-export function releaseAssistantRender(userId: string, id: string, token: string) {
-  return transaction(tx =>
-    tx.$executeRaw(Prisma.sql`DELETE FROM analyst_render_slot
-    WHERE job_id = ${id}::uuid AND user_id = ${userId}::uuid AND lease_token = ${token}::uuid AND phase = 'inspect'`),
-  );
+export function releaseAssistantRender(
+  userId: string,
+  id: string,
+  token: string,
+  delivered: boolean,
+) {
+  return transaction(async tx => {
+    const slot = Prisma.sql`job_id = ${id}::uuid AND user_id = ${userId}::uuid
+      AND lease_token = ${token}::uuid AND phase = 'inspect'`;
+    await tx.$executeRaw(Prisma.sql`UPDATE analyst_render_job SET status = CASE
+      WHEN ${delivered} AND EXISTS (SELECT 1 FROM analyst_render_slot WHERE ${slot}
+        AND lease_until > clock_timestamp()) THEN 'rendered' ELSE 'failed' END
+      WHERE id = ${id}::uuid AND user_id = ${userId}::uuid AND status = 'delivery-pending'
+      AND assistant_delivery AND EXISTS (SELECT 1 FROM analyst_render_slot WHERE ${slot})`);
+    return tx.$executeRaw(Prisma.sql`DELETE FROM analyst_render_slot WHERE ${slot}`);
+  });
 }
 
 export function readyRender(userId: string, chatId: string, id: string) {

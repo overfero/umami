@@ -222,15 +222,18 @@ export function AssistantPage() {
   }
   async function stop() {
     const id = chat?.id;
-    controller.current?.abort();
-    if (id)
+    const activeStream = controller.current;
+    if (id) {
       try {
         await request(ASSISTANT_API.cancel(id), 'POST');
         // Cancel resolves after the host persisted the terminal task; reread it, never infer.
         if (task?.taskId) void refreshTask(task.taskId);
       } catch (e) {
         setError((e as Error).message);
+      } finally {
+        activeStream?.abort();
       }
+    }
   }
   async function refreshTask(taskId: string) {
     try {

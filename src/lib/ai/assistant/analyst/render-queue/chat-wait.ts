@@ -7,13 +7,15 @@ export async function waitForVisualRender({
   signal,
   read,
   onChange,
+  expiresAt = Date.now() + 60_000,
 }: {
   id: string;
   signal: AbortSignal;
   read: (signal: AbortSignal) => Promise<VisualJob[] | null>;
   onChange: (job: VisualJob) => void;
+  expiresAt?: number;
 }) {
-  const wait = AbortSignal.any([signal, AbortSignal.timeout(60_000)]);
+  const wait = AbortSignal.any([signal, AbortSignal.timeout(Math.max(0, expiresAt - Date.now()))]);
   let status: VisualJob['status'] = 'queued';
   while (!wait.aborted) {
     const controller = new AbortController();
@@ -35,11 +37,11 @@ export async function waitForVisualRender({
 }
 
 export async function renderToolResponse(
-  scope: { userId: string; chatId: string; id: string },
+  scope: { userId: string; chatId: string; id: string; expiresAt?: number },
   signal: AbortSignal,
   imageCapability: object | undefined,
   onChange: (job: VisualJob) => void,
-  onDelivery: (release: () => Promise<number>) => void,
+  onDelivery: (release: (delivered: boolean) => Promise<number>) => void,
 ) {
   const { userId, chatId, id } = scope;
   const { chatVisualJobs, deliverAssistantRender } = await import('./service');
@@ -47,6 +49,7 @@ export async function renderToolResponse(
     id,
     signal,
     read: signal => chatVisualJobs(userId, chatId, signal),
+    expiresAt: scope.expiresAt,
     onChange,
   });
   if (status === 'screenshot-ready' && !signal.aborted && canInspectImages(imageCapability)) {

@@ -566,11 +566,59 @@ test.skipIf(!enabled)(
     ]);
     const next = await submit();
     expect(await queue.claimRender()).toBeNull();
-    await delivery?.release();
+    await delivery?.release(true);
     expect(await service.chatVisualJobs(userId, chatId, signal)).toEqual([
       { id, status: 'rendered' },
     ]);
     expect((await queue.claimRender())?.id).toBe(next.id);
+  },
+);
+
+test.skipIf(!enabled)(
+  'does not publish native evidence past the claim-relative cutoff',
+  async () => {
+    const { id, chatId, signal } = await submit();
+    const claim = (await queue.claimRender({ platformManaged: true }))!;
+    expect(claim.id).toBe(id);
+    const { Prisma } = await import('@/generated/prisma/client');
+    await prisma.client.$executeRaw(Prisma.sql`UPDATE analyst_render_job
+    SET lease_until = clock_timestamp() + interval '89 seconds' WHERE id = ${id}::uuid`);
+    expect(await queue.remainingRenderLeaseMs(claim, { forRender: true })).toBe(0);
+    await queue.finishRender(claim, syntheticEvidence(claim));
+    expect(await service.chatVisualJobs(userId, chatId, signal)).toEqual([
+      { id, status: 'failed' },
+    ]);
+  },
+);
+
+test.skipIf(!enabled)('disconnect does not cancel an already enqueued task', async () => {
+  const { id } = await submit();
+  const claim = (await queue.claimRender())!;
+  expect(claim.id).toBe(id);
+  expect(await queue.cancelDisconnectedRenderTask(claim)).toBe(0);
+  expect(await prisma.client.analystTask.findFirst({ where: { id: claim.taskId } })).toMatchObject({
+    status: 'running',
+  });
+});
+
+test.skipIf(!enabled)(
+  'an expired unacknowledged screenshot is never reported rendered',
+  async () => {
+    const { id, chatId, signal } = await submit(userId, true);
+    const job = (await queue.claimRender())!;
+    await queue.finishRender(job, syntheticEvidence(job));
+    const delivery = await service.deliverAssistantRender(userId, chatId, id, signal);
+    expect(delivery?.images).toHaveLength(2);
+    const { Prisma } = await import('@/generated/prisma/client');
+    await prisma.client.$executeRaw(Prisma.sql`UPDATE analyst_render_slot
+    SET lease_until = clock_timestamp() - interval '1 second' WHERE job_id = ${id}::uuid`);
+    expect(await service.chatVisualJobs(userId, chatId, signal)).toEqual([
+      { id, status: 'failed' },
+    ]);
+    await delivery?.release(true);
+    expect(await service.chatVisualJobs(userId, chatId, signal)).toEqual([
+      { id, status: 'failed' },
+    ]);
   },
 );
 

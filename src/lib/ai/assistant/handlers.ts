@@ -33,6 +33,7 @@ type Turn = {
   userId: string;
   controller: AbortController;
   interaction: Interaction;
+  explicitlyCancelled?: boolean;
   /** Settles after the turn's terminal state (task + message) is persisted. */
   finished: Promise<void>;
 };
@@ -147,6 +148,7 @@ export async function cancel(request: Request, context: Context): Promise<Respon
   if (result.response) return result.response;
   const turn = running.get(result.chatId);
   if (turn?.userId === result.userId) {
+    turn.explicitlyCancelled = true;
     turn.controller.abort();
     // Respond only once the cancellation is durable, so a follow-up task read is not stale.
     await turn.finished;
@@ -281,7 +283,8 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
   const queryState = { queries: 0 };
   let finish!: () => void;
   const finished = new Promise<void>(resolve => (finish = resolve));
-  running.set(chatId, { userId, controller, interaction, finished });
+  const turn: Turn = { userId, controller, interaction, finished };
+  running.set(chatId, turn);
   const disconnect = () => {
     disconnected = true;
     controller.abort();
@@ -322,8 +325,8 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
         let readbackRevision: unknown;
         let verified = false;
         let visualPending = false;
-        let visualJobId: string | undefined;
-        let releaseVisualSlot: (() => Promise<number>) | undefined;
+        let releaseVisualSlot: ((delivered: boolean) => Promise<number>) | undefined;
+        let visualDelivered = false;
         // Legacy: fixed 5-minute wall clock. Analyst: 5 minutes of non-waiting execution.
         const timeout = analyst ? undefined : setTimeout(() => controller.abort(), 300000);
         if (analyst) arm(remainingAtPause);
@@ -356,6 +359,7 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
                         'Screenshots were already delivered in this turn. Request another render in a new turn.',
                     };
                   emitTask(undefined, analystToolPhase(name) ?? undefined);
+                  const toolStartedAt = Date.now();
                   const outcome = await lifecycle.executeAnalystTool(
                     name as AnalystToolName,
                     args,
@@ -417,7 +421,6 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
                     const queued =
                       renderQueue && result?.ok === true && result?.status === 'queued';
                     if (queued) {
-                      visualJobId = result.jobId;
                       emit({
                         type: 'visual-job',
                         chatId,
@@ -436,7 +439,7 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
                       ((!renderQueue && result?.ok === true) || visualPending);
                     if (queued && assistantRenderDelivery && !releaseVisualSlot) {
                       const render = await renderToolResponse(
-                        { userId, chatId, id: result.jobId },
+                        { userId, chatId, id: result.jobId, expiresAt: toolStartedAt + 60_000 },
                         controller.signal,
                         imageCapability,
                         job => emit({ type: 'visual-job', chatId, job }),
@@ -445,7 +448,9 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
                         },
                       );
                       return render.images
-                        ? new ImageToolResult(render.json, render.images)
+                        ? new ImageToolResult(render.json, render.images, () => {
+                            visualDelivered = true;
+                          })
                         : render.json;
                     }
                   }
@@ -478,14 +483,22 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
           if (
             scope &&
             lifecycle &&
-            failure === 'Cancelled' &&
-            !deadlineHit &&
-            !(disconnected && visualJobId)
-          )
-            await lifecycle
-              .cancelTask(scope)
-              .then(task => emitTask(task.status))
+            (failure === 'Cancelled' || turn.explicitlyCancelled) &&
+            !deadlineHit
+          ) {
+            const taskScope = scope;
+            const settle =
+              disconnected && !turn.explicitlyCancelled && renderQueue
+                ? import('./analyst/render-queue/store').then(m =>
+                    m.cancelDisconnectedRenderTask(taskScope),
+                  )
+                : lifecycle.cancelTask(taskScope);
+            await settle
+              .then(result => {
+                if (result) emitTask('cancelled');
+              })
               .catch(() => undefined);
+          }
           // Done only after a successful data readback of a saved draft followed by an eligible
           // verification outcome (legacy receipt or data-verified / visual pending, including
           // durable enqueue). Completing the chat task is not visual certification.
@@ -546,7 +559,10 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
           } catch {
             emit({ type: 'error', error: 'Unable to save assistant message', message });
           }
-          if (releaseVisualSlot) await releaseVisualSlot().catch(() => undefined);
+          if (releaseVisualSlot)
+            await releaseVisualSlot(visualDelivered && !failure && !cancelled).catch(
+              () => undefined,
+            );
           running.delete(chatId);
           finish();
           request.signal.removeEventListener('abort', disconnect);

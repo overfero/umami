@@ -295,6 +295,7 @@ async function runImage(repeat: number, session: string | null = null) {
   writeFileSync(bridge, imageBridge(repeat, extensionCopy(dir)));
   const events: any[] = [];
   const { ImageToolResult } = await import('./runtime');
+  let acknowledgments = 0;
   try {
     const outcome = await runAssistantProcess(
       {
@@ -303,7 +304,9 @@ async function runImage(repeat: number, session: string | null = null) {
         imageCapability: syntheticImageCapabilityForTests(),
         signal: new AbortController().signal,
         emit: e => events.push(e),
-        tool: async () => new ImageToolResult({ ok: true, receipt: 'r' }, MAX_IMAGES),
+        tool: async () => new ImageToolResult({ ok: true, receipt: 'r' }, MAX_IMAGES, () => {
+          acknowledgments++;
+        }),
       },
       {
         ...options,
@@ -312,7 +315,7 @@ async function runImage(repeat: number, session: string | null = null) {
         tools: ['analyst_verify_render'],
       },
     );
-    return { outcome, events };
+    return { outcome, events, acknowledgments };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -339,8 +342,9 @@ it('round-trips maximal 6×1 MiB images and keeps them out of session, parts and
     expect(Buffer.from(i.data, 'base64').length).toBe(1024 * 1024);
     expect(isValidPng(Buffer.from(i.data, 'base64'))).toBe(true);
   }
-  const { outcome, events } = await runImage(2);
+  const { outcome, events, acknowledgments } = await runImage(2);
   expect(outcome.error).toBeUndefined();
+  expect(acknowledgments).toBe(2);
   expect(seeded(outcome.session!)).toBe(false);
   expect(outcome.session).toContain('[screenshot omitted sha256=');
   expect(outcome.session).toContain('"toolCallId":"t1"');
