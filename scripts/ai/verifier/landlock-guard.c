@@ -1,5 +1,5 @@
-// Linux x86-64, Landlock ABI >= 4. Trusted parent retains only the job cgroup controls;
-// the child closes those descriptors before applying irreversible filters and execing Node.
+// Linux x86-64 process supervisor. UMAMI_NATIVE_ONLY excludes the optional
+// Landlock/seccomp backend entirely; it does not provide browser isolation.
 // glibc's documented feature-test macro, not an application identifier.
 // pi-lens-ignore: no-reserved-identifiers
 #define _GNU_SOURCE 1
@@ -10,12 +10,14 @@
 #include <errno.h>
 #include <limits.h>
 #include <fcntl.h>
-#include <linux/audit.h>
 #include <linux/capability.h>
+#include <linux/magic.h>
+#ifndef UMAMI_NATIVE_ONLY
+#include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/landlock.h>
 #include <linux/seccomp.h>
-#include <linux/magic.h>
+#endif
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
@@ -38,6 +40,7 @@
 
 typedef char require_native_word_size[(sizeof(long) == 8) ? 1 : -1];
 
+#ifndef UMAMI_NATIVE_ONLY
 #define ARRAY(a) (sizeof(a) / sizeof((a)[0]))
 #define ERRNO(e) (SECCOMP_RET_ERRNO | (e))
 #define FIELD(x) offsetof(struct seccomp_data, x)
@@ -160,6 +163,8 @@ static int filesystem(const char *stage, const char *scratch, const char *node, 
     close(rules);
     return result;
 }
+
+#endif
 
 static int limit(int which, rlim_t value) {
     const struct rlimit lim = { value, value };
@@ -312,8 +317,10 @@ static int worker(int parent, const char *stage, const char *scratch, int platfo
         setenv("PLAYWRIGHT_BROWSERS_PATH", browsers, 1) ||
         setenv("PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS", "1", 1) || setenv("LANG", "C.UTF-8", 1) ||
         limit(RLIMIT_CORE, 0) || limit(RLIMIT_FSIZE, 64 * 1024 * 1024) || limit(RLIMIT_NOFILE, 1024) ||
-        prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || drop_caps() ||
-        (!plain && (filesystem(stage, scratch, node, browser) || seccomp_policy(platform)))) return -1;
+        prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || drop_caps()) return -1;
+#ifndef UMAMI_NATIVE_ONLY
+    if (!plain && (filesystem(stage, scratch, node, browser) || seccomp_policy(platform))) return -1;
+#endif
     argv[0] = node; // caller passes a writable argv vector with one reserved element
     execv(node, argv);
     return -1;
@@ -341,7 +348,11 @@ int main(int argc, char **argv) {
     sigemptyset(&child_action.sa_mask);
     if (plain && sigaction(SIGCHLD, &child_action, NULL))
         return preflight ? preflight_failed("SIGCHLD") : 125;
+#ifdef UMAMI_NATIVE_ONLY
+    if (!plain) return 125;
+#else
     if (!plain && abi() < 4) return preflight ? preflight_failed("Landlock ABI >= 4 required") : 125;
+#endif
     if (preflight) {
         int platform = plain || !strcmp(argv[1], "--preflight-platform");
         struct sigaction action = { .sa_handler = stop };
@@ -379,7 +390,8 @@ int main(int argc, char **argv) {
             close(children);
             if (life >= 0) close(life);
         }
-        if (plain) return 0;
+        if (plain) return stopping ? preflight_error("interrupted", EINTR) : 0;
+#ifndef UMAMI_NATIVE_ONLY
         const struct { uint64_t fs, net; } rights = { (1ULL << 15) - 1, 3 };
         int rules = syscall(SYS_landlock_create_ruleset, &rights, sizeof(rights), 0);
         if (rules < 0 || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
@@ -391,6 +403,9 @@ int main(int argc, char **argv) {
         if (open("/proc/self/status", O_RDONLY) != -1 || errno != EACCES)
             return preflight_failed("filesystem denial");
         return stopping ? preflight_error("interrupted", EINTR) : 0;
+#else
+        return 125;
+#endif
     }
     if (argc < 7) return 125;
     int app = atoi(argv[1]), seconds = atoi(argv[5]);

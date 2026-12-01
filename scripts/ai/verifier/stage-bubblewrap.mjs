@@ -129,7 +129,7 @@ function stage(target, browsers, backend, bundle) {
   if (typeof revision !== 'string' || !/^\d+$/.test(revision))
     throw new Error('Browser revision refused');
   if (
-    backend === 'landlock' &&
+    backend !== 'bubblewrap' &&
     !/^\/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*\/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(target)
   )
     throw new Error(
@@ -209,9 +209,11 @@ function stage(target, browsers, backend, bundle) {
       'scripts/ai/verifier/container-worker.mjs',
     ])
       copy(join(checkout, path), join(root, path));
-    copy(join(checkout, 'scripts/ai/verifier/bubblewrap-guard.mjs'), join(scratch, 'guard.mjs'));
-    writeFileSync(join(scratch, 'seccomp.bpf'), socketFilter(), { mode: 0o644 });
-    if (backend === 'landlock') {
+    if (backend !== 'native-managed') {
+      copy(join(checkout, 'scripts/ai/verifier/bubblewrap-guard.mjs'), join(scratch, 'guard.mjs'));
+      writeFileSync(join(scratch, 'seccomp.bpf'), socketFilter(), { mode: 0o644 });
+    }
+    if (backend !== 'bubblewrap') {
       writeFileSync(
         join(root, 'etc/fonts/landlock.conf'),
         `<?xml version="1.0"?><fontconfig><dir>${target}/root/fonts</dir><cachedir prefix="xdg">fontconfig</cachedir></fontconfig>\n`,
@@ -228,6 +230,7 @@ function stage(target, browsers, backend, bundle) {
           '-fPIE',
           '-pie',
           '-Wl,-z,relro,-z,now',
+          ...(backend === 'native-managed' ? ['-DUMAMI_NATIVE_ONLY'] : []),
           `-DLANDLOCK_CHROME_PATH="browsers/${browser}/${shell}/chrome-headless-shell"`,
           '-o',
           join(scratch, 'landlock-guard'),
@@ -258,12 +261,12 @@ const [target, browsers, backend = 'bubblewrap', libs, fonts, ...extra] = proces
 if (
   !target ||
   !browsers ||
-  !['bubblewrap', 'landlock'].includes(backend) ||
+  !['bubblewrap', 'landlock', 'native-managed'].includes(backend) ||
   extra.length ||
-  ((libs || fonts) && (backend !== 'landlock' || !libs || !fonts))
+  ((libs || fonts) && (backend === 'bubblewrap' || !libs || !fonts))
 )
   throw new Error(
-    'Usage: stage-bubblewrap.mjs /absolute/new-runtime /absolute/playwright-cache [bubblewrap|landlock] [/absolute/library-dir /absolute/font-dir]',
+    'Usage: stage-bubblewrap.mjs /absolute/new-runtime /absolute/playwright-cache [bubblewrap|landlock|native-managed] [/absolute/library-dir /absolute/font-dir]',
   );
 const bundle = libs && { libs: bundleDirectory(libs), fonts: bundleDirectory(fonts) };
 stage(target, bundle ? bundleDirectory(browsers) : browsers, backend, bundle);

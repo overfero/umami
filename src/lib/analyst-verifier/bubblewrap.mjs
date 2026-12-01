@@ -89,7 +89,7 @@ export function validateBubblewrapRuntime(runtime) {
   }
 }
 
-export function validateStagedRuntime(runtime) {
+export function validateStagedRuntime(runtime, { nativeManaged = false } = {}) {
   try {
     // Require an operator-controlled canonical directory, not the app root or a mutable symlink.
     if (
@@ -119,8 +119,7 @@ export function validateStagedRuntime(runtime) {
     inspect(runtime);
     if (readFileSync(join(runtime, 'READY'), 'utf8') !== RUNTIME_MARKER) throw unavailable();
     for (const path of [
-      'guard.mjs',
-      'seccomp.bpf',
+      ...(nativeManaged ? [] : ['guard.mjs', 'seccomp.bpf']),
       'root/bin/node',
       'root/node_modules/playwright-core/package.json',
       'root/src/lib/analyst-verifier/worker.mjs',

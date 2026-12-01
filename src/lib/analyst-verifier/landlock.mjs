@@ -43,7 +43,7 @@ export function validateLandlockRuntime(
   try {
     if (process.platform !== 'linux' || process.arch !== 'x64' || !process.getuid())
       throw unavailable();
-    const stage = validateStagedRuntime(runtime);
+    const stage = validateStagedRuntime(runtime, { nativeManaged });
     const path = join(stage, 'landlock-guard');
     const stat = lstatSync(path);
     if (!stat.isFile() || !(stat.mode & 0o100)) throw unavailable();

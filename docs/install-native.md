@@ -12,7 +12,7 @@ Run these commands from the release checkout **as the actual Umami account**, be
 node scripts/ai/verifier/landlock-preflight.mjs --native-managed
 ```
 
-`native-managed` does not require Landlock, `PR_SET_DUMPABLE`, or pidfds. It does require child subreaping, readable `/proc/self/task/<tid>/children` and `/proc/self/fd`, `waitid`, `waitpid`, and timerfds. If `close_range` is unavailable (`ENOSYS` or `EINVAL`), this mode closes inherited descriptors by enumerating its own `/proc/self/fd`. It signals only children confirmed by `waitid` without reaping them, and only `waitpid(ECHILD)` confirms the process tree is gone. A lost guard or unconfirmed cleanup still fences the attempt. Other guard modes do not use this compatibility path.
+The `native-managed` setup builds a process-supervision-only guard: Landlock and seccomp code and headers are excluded at compile time, and the runtime does not contain a seccomp policy. It does not require `PR_SET_DUMPABLE` or pidfds. Chromium runs without an additional Umami filesystem, network, or namespace sandbox; the enclosing platform's policies still apply. It does require child subreaping, readable `/proc/self/task/<tid>/children` and `/proc/self/fd`, `waitid`, `waitpid`, and timerfds. If `close_range` is unavailable (`ENOSYS` or `EINVAL`), this mode closes inherited descriptors by enumerating its own `/proc/self/fd`. It signals only children confirmed by `waitid` without reaping them, and only `waitpid(ECHILD)` confirms the process tree is gone. A lost guard or unconfirmed cleanup still fences the attempt. Other guard modes do not use this compatibility path.
 
 Run the proof in the exact Cloudera CML application runtime; a pass elsewhere does not qualify it. Do not bypass the preflight or expose the service as a fully working visual deployment if the worker fails qualification. If the guard exits on `SIGKILL`, retain the timestamp and exit status and ask the platform operator to check the corresponding pod/node events; a successful retry does not explain the interruption.
 
@@ -35,7 +35,7 @@ sh scripts/ai/verifier/setup-native.sh "$work" --offline \
 
 This command runs no package installs or browser downloads. It still needs Node, a native compiler/toolchain with Linux UAPI headers, and `/usr/bin/ldd` in the pod. If those are absent, provision them in an approved ML Runtime. It does not make the separate application dependency install offline; transfer those dependencies through the approved mirror/cache as well. Test a saved synthetic board with known chart labels from CML, not just `/api/heartbeat`: drain the Assistant stream, confirm the queue job exists, check real desktop/narrow capture contents privately, and verify one inspection outcome in the originating chat.
 
-Keep the printed runtime path at that location. It contains no provider credentials. Use a new directory for each release and retain the old stage until its workers have drained.
+Keep `umami-run` for application files only. Do not put bisect artifacts or any guard binaries there. The setup script rejects a work directory inside `umami-run`; keep the qualified verifier guard at the printed runtime path under a separate private directory, such as `$HOME/umami-runtime`. Preflight compiles a temporary executable outside both directories and removes it when done. The verifier runtime contains no provider credentials. Use a new directory for each release and retain the old stage until its workers have drained.
 
 ## 2. Provision PostgreSQL and verify the application login
 

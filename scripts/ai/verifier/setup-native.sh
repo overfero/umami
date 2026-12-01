@@ -22,6 +22,7 @@ if [ ! -d "$work" ] || [ "$(realpath -- "$work")" != "$work" ]; then
 fi
 case "$work/" in
   "$checkout/"*) echo 'Use a work directory outside the checkout.' >&2; exit 2 ;;
+  */umami-run/*) echo 'Keep verifier binaries outside umami-run; use a separate private directory.' >&2; exit 2 ;;
 esac
 if [ -e "$work/runtime" ] || [ -L "$work/runtime" ]; then
   echo 'Runtime already exists; use a new work directory for each release.' >&2
@@ -33,12 +34,12 @@ node scripts/ai/verifier/landlock-preflight.mjs --native-managed
 if [ "$#" -eq 5 ]; then
   # The operator pre-provisions the locked playwright-core and browser bundle.
   # Offline mode never installs packages or downloads browser revisions.
-  node scripts/ai/verifier/stage-bubblewrap.mjs "$work/runtime" "$3" landlock "$4" "$5"
+  node scripts/ai/verifier/stage-bubblewrap.mjs "$work/runtime" "$3" native-managed "$4" "$5"
 else
   npm ci --prefix deploy/analyst-verifier --ignore-scripts --no-audit --no-fund
   export PLAYWRIGHT_BROWSERS_PATH="$work/browsers"
   node deploy/analyst-verifier/node_modules/playwright-core/cli.js install --only-shell chromium
-  node scripts/ai/verifier/stage-bubblewrap.mjs "$work/runtime" "$PLAYWRIGHT_BROWSERS_PATH" landlock
+  node scripts/ai/verifier/stage-bubblewrap.mjs "$work/runtime" "$PLAYWRIGHT_BROWSERS_PATH" native-managed
 fi
 node scripts/ai/verifier/landlock-proof.mjs "$work/runtime" --native-managed
 printf '\nNative worker proof passed. Configure the server with:\nAI_ANALYST_VERIFIER_LAUNCHER=native-managed\nAI_ANALYST_VERIFIER_RUNTIME=%s/runtime\n' "$work"

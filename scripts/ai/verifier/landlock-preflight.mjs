@@ -10,9 +10,19 @@ try {
     throw new Error('Requires unprivileged Linux x86-64');
   const guard = join(dir, 'guard');
   const source = fileURLToPath(new URL('./landlock-guard.c', import.meta.url));
+  const nativeManaged = process.argv[2] === '--native-managed';
   const built = spawnSync(
     '/usr/bin/cc',
-    ['-std=c17', '-Wall', '-Wextra', '-Werror', '-o', guard, source],
+    [
+      '-std=c17',
+      '-Wall',
+      '-Wextra',
+      '-Werror',
+      ...(nativeManaged ? ['-DUMAMI_NATIVE_ONLY'] : []),
+      '-o',
+      guard,
+      source,
+    ],
     {
       env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' },
       timeout: 30_000,
@@ -20,7 +30,6 @@ try {
     },
   );
   if (built.status !== 0) throw new Error('Cannot compile native guard');
-  const nativeManaged = process.argv[2] === '--native-managed';
   const platformManaged = process.argv[2] === '--platform-managed';
   const smoke = spawnSync(
     guard,
