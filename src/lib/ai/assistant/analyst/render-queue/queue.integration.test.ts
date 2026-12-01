@@ -146,7 +146,7 @@ afterAll(async () => {
   // Namespace is exclusively owned and dropped by the fixture launcher, not this test.
 });
 
-async function submit(principal = userId) {
+async function submit(principal = userId, assistantDelivery = false) {
   const chat = await createChat(principal, 'Queue integration');
   testChats.set(chat.id, null);
   const task = await ensureTask(principal, chat.id, 'Render');
@@ -159,6 +159,7 @@ async function submit(principal = userId) {
     { chatId: chat.id, userId: principal, taskId: task.id },
     target!,
     signal,
+    { assistantDelivery },
   );
   testChats.set(chat.id, id);
   expect(id).not.toBeNull();
@@ -428,7 +429,8 @@ test.skipIf(!enabled)(
           AND lease_token = ${next!.token}::uuid AND phase = 'render'
           AND cleanup_required AND lease_until <= clock_timestamp()`),
       ).toBe(1);
-      for (const expected of [waiting, sameUser]) {
+      // Cleanup failure is terminal for the original job; recovery only releases its fence.
+      for (const expected of [sameUser]) {
         const claimed = await queue.claimRender();
         expect(claimed?.id).toBe(expected.id);
         expect(await queue.finishRender(claimed!, { status: 'failed' })).toBe(1);
@@ -545,6 +547,46 @@ test.skipIf(!enabled)(
     expect(await service.chatVisualJobs(userId, chatId, signal)).toEqual([{ id, status: 'stale' }]);
   },
 );
+
+test.skipIf(!enabled)(
+  'hands screenshots only to the owner once, without dispatching background vision',
+  async () => {
+    const { id, chatId, signal } = await submit(userId, true);
+    const job = await queue.claimRender();
+    expect(job?.id).toBe(id);
+    await queue.finishRender(job!, syntheticEvidence(job!));
+    const { claimInspection } = await import('./inspection-store');
+    expect(await claimInspection()).toBeNull();
+    expect(await service.deliverAssistantRender(other, chatId, id, signal)).toBeNull();
+    const delivery = await service.deliverAssistantRender(userId, chatId, id, signal);
+    expect(delivery?.images).toHaveLength(2);
+    expect(await service.deliverAssistantRender(userId, chatId, id, signal)).toBeNull();
+    expect(await service.chatVisualJobs(userId, chatId, signal)).toEqual([
+      { id, status: 'inspecting' },
+    ]);
+    const next = await submit();
+    expect(await queue.claimRender()).toBeNull();
+    await delivery?.release();
+    expect(await service.chatVisualJobs(userId, chatId, signal)).toEqual([
+      { id, status: 'rendered' },
+    ]);
+    expect((await queue.claimRender())?.id).toBe(next.id);
+  },
+);
+
+test.skipIf(!enabled)('publishes failed without releasing an unconfirmed render slot', async () => {
+  const first = await submit();
+  const job = await queue.claimRender({ platformManaged: true });
+  expect(job?.id).toBe(first.id);
+  expect(await queue.failRenderWithUnconfirmedCleanup(job!)).toBe(1);
+  expect(await service.chatVisualJobs(userId, first.chatId, first.signal)).toEqual([
+    { id: first.id, status: 'failed' },
+  ]);
+  await submit();
+  const next = await submit(other);
+  expect((await queue.claimRender())?.id).toBe(next.id);
+  expect(await queue.claimRender()).toBeNull();
+});
 
 test.skipIf(!enabled)(
   'only the owning chat can read validated PNGs, and a changed analysis cannot inherit readiness',

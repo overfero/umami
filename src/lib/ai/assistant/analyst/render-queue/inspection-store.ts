@@ -26,7 +26,7 @@ export function claimInspection() {
       WITH candidate AS (
         SELECT id, (inspection_dispatched OR inspection_attempts >= 2) AS settlement_only
         FROM analyst_render_job candidate_job
-        WHERE status = 'screenshot-ready' AND artifact_until > clock_timestamp()
+        WHERE status = 'screenshot-ready' AND NOT assistant_delivery AND artifact_until > clock_timestamp()
           AND deadline_at > clock_timestamp() AND retain_until > clock_timestamp()
           AND inspection_attempts < 3
           AND (inspection_until IS NULL OR inspection_until <= clock_timestamp())

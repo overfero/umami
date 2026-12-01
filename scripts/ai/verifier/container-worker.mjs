@@ -44,7 +44,12 @@ let used = false;
 let browser;
 // Host death can leave a Docker attach request's stdin in an ambiguous state. Keep an
 // independent container wall-clock limit, including launch and browser shutdown.
-setTimeout(() => process.exit(1), 45_000).unref();
+const native = process.env.UMAMI_NATIVE_RENDER_WORKER === '1';
+const deadline = native ? 60_000 : 45_000;
+setTimeout(() => {
+  if (native) controller.abort();
+  else process.exit(1);
+}, deadline).unref();
 createInterface({ input: process.stdin }).on('line', async line => {
   let message;
   try {
@@ -61,7 +66,8 @@ createInterface({ input: process.stdin }).on('line', async line => {
   if (message.type !== 'job' || used) return;
   used = true;
   try {
-    browser = await chromium.launch({ headless: true });
+    browser = await chromium.launch({ headless: true, ...(native ? { timeout: deadline } : {}) });
+    if (controller.signal.aborted) throw new Error('cancelled_or_timeout');
     const artifacts = createArtifactStore({ authorize });
     const result = await renderJob({
       browser,
@@ -72,6 +78,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
       authorize,
       artifacts,
       signal: controller.signal,
+      ...(native ? { timeoutMs: deadline } : {}),
       transport,
     });
     const images = await artifacts.get(result.artifactId, message.scope);
@@ -82,8 +89,10 @@ createInterface({ input: process.stdin }).on('line', async line => {
       images: images.map(image => ({ mime: image.mime, data: image.bytes.toString('base64') })),
     });
   } catch (error) {
-    await browser?.close();
     try {
+      // In direct mode, a launch failure is not proof that no child was spawned.
+      if (native && !browser) process.exit(1);
+      await browser?.close();
       const code = [
         'browser_errors',
         'browser_crashed',
@@ -103,6 +112,11 @@ createInterface({ input: process.stdin }).on('line', async line => {
 });
 process.stdin.on('end', () => {
   controller.abort();
+  if (native && used) return; // Let the active job finish launch/close before acknowledgement.
   if (!browser) process.exit(0);
-  else void browser.close().finally(() => process.exit(0));
+  else
+    void browser.close().then(
+      () => process.exit(0),
+      () => process.exit(1),
+    );
 });

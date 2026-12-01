@@ -12,6 +12,8 @@ export const policySources = [
   'src/lib/ai/assistant/handlers.ts',
   'src/lib/ai/assistant/analyst/tools.ts',
   'src/lib/ai/assistant/analyst/render-queue/authority.ts',
+  'src/lib/ai/assistant/analyst/render-queue/chat-wait.ts',
+  'src/lib/ai/assistant/analyst/render-queue/service.ts',
   'src/lib/ai/assistant/analyst/render-queue/inspection-contract.ts',
   'src/lib/ai/assistant/analyst/render-queue/inspection-provider.ts',
   'src/lib/ai/assistant/analyst/render-queue/inspection-store.ts',

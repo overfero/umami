@@ -16,11 +16,15 @@ import {
   validateLandlockCgroup,
   validateLandlockRuntime,
 } from '../../../src/lib/analyst-verifier/landlock.mjs';
+import { validateNativeManagedRuntime } from '../../../src/lib/analyst-verifier/native-managed.mjs';
 import { createVerifierPort } from '../../../src/lib/analyst-verifier/port.mjs';
 
+const nativeDirect = process.argv[3] === '--native-direct';
 const nativeManaged = process.argv[3] === '--native-managed';
-const platformManaged = nativeManaged || process.argv[3] === '--platform-managed';
-const stage = validateLandlockRuntime(process.argv[2], { platformManaged, nativeManaged });
+const platformManaged = nativeDirect || nativeManaged || process.argv[3] === '--platform-managed';
+const stage = nativeDirect
+  ? validateNativeManagedRuntime(process.argv[2])
+  : validateLandlockRuntime(process.argv[2], { platformManaged, nativeManaged });
 const startManaged = nativeManaged ? startNativeManaged : startPlatformLandlock;
 const cgroup = platformManaged
   ? null
@@ -66,8 +70,9 @@ async function ready(job) {
 
 try {
   await once(server, 'listening');
-  for (const expire of [false, true]) {
-    const code = `
+  if (!nativeDirect) {
+    for (const expire of [false, true]) {
+      const code = `
       const assert = require('node:assert/strict');
       const fs = require('node:fs');
       const net = require('node:net');
@@ -103,72 +108,73 @@ try {
         process.stdout.write('ready '+process.pid+' '+child.pid+'\\n');
         setInterval(()=>{},1000);
       })().catch(()=>process.exit(1));`;
-    const options = { seconds: expire ? 5 : 45 };
-    const job = platformManaged
-      ? startManaged(stage, ['-e', code], options)
-      : startLandlock(stage, cgroup, ['-e', code], options);
-    try {
-      const pids = await ready(job);
-      const read = file => readFileSync(join(job.group, file), 'utf8').trim();
-      if (platformManaged) assert.equal(job.group, null);
-      else {
-        assert.equal(read('memory.max'), '1073741824');
-        assert.equal(read('memory.swap.max'), '0');
-        assert.equal(read('pids.max'), '256');
-        assert.equal(read('cpu.max'), '200000 100000');
-        assert.ok(pids.every(pid => read('cgroup.procs').split('\n').includes(String(pid))));
-      }
-      if (expire) {
-        let timer;
-        try {
-          const result = await Promise.race([
-            job.closed,
-            new Promise((_, reject) => {
-              timer = setTimeout(() => reject(new Error('Deadline did not kill sandbox')), 9000);
-            }),
-          ]);
-          assert.equal(result.code, 124);
-        } finally {
-          clearTimeout(timer);
+      const options = { seconds: expire ? 5 : 45 };
+      const job = platformManaged
+        ? startManaged(stage, ['-e', code], options)
+        : startLandlock(stage, cgroup, ['-e', code], options);
+      try {
+        const pids = await ready(job);
+        const read = file => readFileSync(join(job.group, file), 'utf8').trim();
+        if (platformManaged) assert.equal(job.group, null);
+        else {
+          assert.equal(read('memory.max'), '1073741824');
+          assert.equal(read('memory.swap.max'), '0');
+          assert.equal(read('pids.max'), '256');
+          assert.equal(read('cpu.max'), '200000 100000');
+          assert.ok(pids.every(pid => read('cgroup.procs').split('\n').includes(String(pid))));
         }
-        if (!platformManaged) assert.match(read('cgroup.events'), /^populated 0$/m);
+        if (expire) {
+          let timer;
+          try {
+            const result = await Promise.race([
+              job.closed,
+              new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error('Deadline did not kill sandbox')), 9000);
+              }),
+            ]);
+            assert.equal(result.code, 124);
+          } finally {
+            clearTimeout(timer);
+          }
+          if (!platformManaged) assert.match(read('cgroup.events'), /^populated 0$/m);
+        }
+        await job.cleanup();
+        for (const pid of pids) assert.throws(() => lstatSync(`/proc/${pid}`), { code: 'ENOENT' });
+        for (const path of [job.group, job.scratch].filter(Boolean))
+          assert.throws(() => lstatSync(path), { code: 'ENOENT' });
+      } finally {
+        await job.cleanup();
       }
-      await job.cleanup();
-      for (const pid of pids) assert.throws(() => lstatSync(`/proc/${pid}`), { code: 'ENOENT' });
-      for (const path of [job.group, job.scratch].filter(Boolean))
-        assert.throws(() => lstatSync(path), { code: 'ENOENT' });
-    } finally {
-      await job.cleanup();
     }
-  }
-  if (platformManaged) {
-    // This worker never forks. Killing its guard interrupts the cleanup proof, even
-    // though the worker itself exits via parent-death SIGKILL. Do not claim success.
-    const job = startManaged(
-      stage,
-      ['-e', "process.stdout.write('running\\n'); setInterval(()=>{},1000)"],
-      { seconds: 8 },
+    if (platformManaged) {
+      // This worker never forks. Killing its guard interrupts the cleanup proof, even
+      // though the worker itself exits via parent-death SIGKILL. Do not claim success.
+      const job = startManaged(
+        stage,
+        ['-e', "process.stdout.write('running\\n'); setInterval(()=>{},1000)"],
+        { seconds: 8 },
+      );
+      try {
+        const [data] = await once(job.proc.stdout, 'data', { signal: AbortSignal.timeout(5000) });
+        assert.equal(data.toString(), 'running\n');
+        job.proc.kill('SIGKILL');
+        assert.equal((await job.closed).signal, 'SIGKILL');
+        await assert.rejects(job.cleanup(), { message: 'worker_cleanup_failed' });
+        assert.ok(lstatSync(job.scratch).isDirectory());
+      } finally {
+        // Only this no-fork synthetic worker, after the guard and stdio have closed.
+        await job.cleanup().catch(() => undefined);
+        if (job.proc.signalCode === 'SIGKILL')
+          rmSync(job.scratch, { force: true, recursive: true });
+      }
+    }
+    assert.equal(connections, 0);
+    console.log(
+      nativeManaged
+        ? 'Native process canaries passed: clean environment, scratch, cancellation, expiry and guard loss. No additional OS file/network isolation.'
+        : `Landlock canaries passed: read/write restrictions, denied signal/loopback, detached-child cancellation and expiry. ${platformManaged ? 'No per-render cgroup quotas.' : 'Verified per-render cgroup limits.'} PIDs remain visible.`,
     );
-    try {
-      const [data] = await once(job.proc.stdout, 'data', { signal: AbortSignal.timeout(5000) });
-      assert.equal(data.toString(), 'running\n');
-      job.proc.kill('SIGKILL');
-      assert.equal((await job.closed).signal, 'SIGKILL');
-      await assert.rejects(job.cleanup(), { message: 'worker_cleanup_failed' });
-      assert.ok(lstatSync(job.scratch).isDirectory());
-    } finally {
-      // Only this no-fork synthetic worker, after the guard and stdio have closed.
-      await job.cleanup().catch(() => undefined);
-      if (job.proc.signalCode === 'SIGKILL') rmSync(job.scratch, { force: true, recursive: true });
-    }
   }
-  assert.equal(connections, 0);
-  console.log(
-    nativeManaged
-      ? 'Native process canaries passed: clean environment, scratch, cancellation, expiry and guard loss. No additional OS file/network isolation.'
-      : `Landlock canaries passed: read/write restrictions, denied signal/loopback, detached-child cancellation and expiry. ${platformManaged ? 'No per-render cgroup quotas.' : 'Verified per-render cgroup limits.'} PIDs remain visible.`,
-  );
-
   const scope = {
     userId: 'u',
     taskId: 't',
@@ -182,11 +188,12 @@ try {
   }));
   const port = createVerifierPort({
     enabled: true,
-    launcher: nativeManaged
-      ? createNativeManagedLauncher({ runtime: stage })
-      : platformManaged
-        ? createPlatformLandlockLauncher({ runtime: stage })
-        : createLandlockLauncher({ runtime: stage, cgroup }),
+    launcher:
+      nativeManaged || nativeDirect
+        ? createNativeManagedLauncher({ runtime: stage })
+        : platformManaged
+          ? createPlatformLandlockLauncher({ runtime: stage })
+          : createLandlockLauncher({ runtime: stage, cgroup }),
     authorize: async () => true,
     prepare: async (_, widgets) =>
       widgets.map(w => ({
@@ -204,7 +211,7 @@ try {
   assert.equal((await port.fetch(result.artifactId, scope)).length, result.receipt.views.length);
   port.cleanup(scope);
   console.log(
-    `${nativeManaged ? 'Native managed' : 'Landlock'} proof passed: ${result.receipt.views.length} bounded PNGs across both viewports (synthetic canvas; not inspected).`,
+    `${nativeManaged || nativeDirect ? 'Native managed' : 'Landlock'} proof passed: ${result.receipt.views.length} bounded PNGs across both viewports (synthetic canvas; not inspected).`,
   );
 } finally {
   server.close();

@@ -144,6 +144,8 @@ export interface AnalystInput {
   now?: () => number;
   /** Opaque host-resolved preflight grant, never tool/request arguments. */
   imageCapability?: object;
+  /** Host-selected destination for the screenshots, never a tool argument. */
+  assistantRenderDelivery?: boolean;
 }
 
 /** Images are never part of the JSON result; the runtime transports them separately. */
@@ -789,7 +791,9 @@ async function queueRender(
   if (draft && draft.revision !== target.boardRevision)
     return fail('conflict', 'Board revision changed; reread before requesting a render');
   await consume(input.scope, args.rerender ? 'rerenders' : 'renders');
-  const id = await enqueueRender(input.scope, target, signal);
+  const id = await enqueueRender(input.scope, target, signal, {
+    assistantDelivery: input.assistantRenderDelivery === true,
+  });
   return id
     ? {
         ok: true,

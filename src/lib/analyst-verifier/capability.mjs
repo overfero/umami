@@ -34,7 +34,11 @@ function validScope(scope) {
  * @param {{ now?: () => number, authorize: (scope: object) => Promise<boolean> | boolean }} options
  * `authorize` re-checks current authority (permissions + exact revisions) on every use.
  */
-export function createCapabilityStore({ now = Date.now, authorize }) {
+export function createCapabilityStore({
+  now = Date.now,
+  authorize,
+  sessionTtlMs = SESSION_TTL_MS,
+}) {
   if (typeof authorize !== 'function') throw new Error('authorize callback required');
   const capabilities = new Map();
   const sessions = new Map();
@@ -76,7 +80,7 @@ export function createCapabilityStore({ now = Date.now, authorize }) {
         throw new CapabilityError('revoked');
       if (cap.expiresAt <= now()) throw new CapabilityError('expired_capability');
       const sessionId = token();
-      sessions.set(digest(sessionId), { scope: cap.scope, expiresAt: now() + SESSION_TTL_MS });
+      sessions.set(digest(sessionId), { scope: cap.scope, expiresAt: now() + sessionTtlMs });
       return { sessionId, scope: cap.scope, readOnly: true };
     },
 

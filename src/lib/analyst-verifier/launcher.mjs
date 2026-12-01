@@ -10,11 +10,11 @@ import { startBubblewrap, validateBubblewrapRuntime, WORKER } from './bubblewrap
 import {
   LANDLOCK_WORKER,
   startLandlock,
-  startNativeManaged,
   startPlatformLandlock,
   validateLandlockCgroup,
   validateLandlockRuntime,
 } from './landlock.mjs';
+import { startNativeWorker, validateNativeManagedRuntime } from './native-managed.mjs';
 
 export const VERIFIER_IMAGE = 'umami-analyst-verifier:local';
 /** Never resolvable: the container has no network; requests to it are intercepted in-browser. */
@@ -200,8 +200,8 @@ export function createPlatformLandlockLauncher({ runtime } = {}) {
 
 /** Explicit platform-only mode, with no additional OS file or network isolation. */
 export function createNativeManagedLauncher({ runtime }) {
-  const stage = validateLandlockRuntime(runtime, { nativeManaged: true });
-  return nativeLauncher('native-managed', () => startNativeManaged(stage, [LANDLOCK_WORKER]));
+  const stage = validateNativeManagedRuntime(runtime);
+  return nativeLauncher('native-managed', () => startNativeWorker(stage));
 }
 
 function nativeLauncher(kind, start) {

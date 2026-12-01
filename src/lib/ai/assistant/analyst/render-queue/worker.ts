@@ -8,6 +8,7 @@ import { fixtureOverlapBarrier } from './fixture-overlap';
 import {
   claimRender,
   finishRender,
+  failRenderWithUnconfirmedCleanup,
   ownsLease,
   remainingRenderLeaseMs,
   reserveRenderCleanup,
@@ -27,7 +28,7 @@ export async function runQueuedRender(
   const leaseMs = (await remainingRenderLeaseMs(job)) - (performance.now() - started);
   // Leave room for the container's independent 45s lifetime even if Docker cleanup fails.
   // Subtract time spent reading the DB conservatively; replica wall clocks need not agree.
-  const remaining = Math.floor(Math.min(90_000, leaseMs - 50_000));
+  const remaining = Math.floor(Math.min(job.platformManaged ? 60_000 : 90_000, leaseMs - 50_000));
   if (remaining <= 0 || shutdown.aborted) return noRender();
   const signal = AbortSignal.any([shutdown, AbortSignal.timeout(remaining)]);
   const scope = {
@@ -96,7 +97,10 @@ export async function runQueuedRender(
   } catch (error) {
     // Normal launcher failure/cancellation can settle after cleanup. Unconfirmed cleanup
     // leaves the durable fence in place and also stops this replica's render loop.
-    if (error instanceof Error && error.message === 'worker_cleanup_failed') throw error;
+    if (error instanceof Error && error.message === 'worker_cleanup_failed') {
+      await failRenderWithUnconfirmedCleanup(job).catch(() => undefined);
+      throw error;
+    }
     result = { status: 'failed' };
   } finally {
     if (artifactId) port.discard(artifactId);

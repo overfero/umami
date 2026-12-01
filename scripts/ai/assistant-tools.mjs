@@ -481,7 +481,7 @@ export default function (pi) {
     analyst_readback:
       'Given a saved boardId, returns its current board/analysis revisions and widget execution evidence. Check it after commit before queueing visual verification; readback is not a browser render.',
     analyst_verify_render: renderQueue
-      ? 'Queue the saved board revision by boardId after analyst_readback. Returns jobId, boardRevision and queued status, not pixels or a verdict. Wait for the background inspection result in the originating chat.'
+      ? 'Render a saved board revision by boardId after analyst_readback. Returns screenshot image blocks when available during this turn, or pending/failed status. It does not inspect the images. Review them yourself against the user’s request and do not claim verification if none were received.'
       : 'Request an isolated render of a board revision; returns a receipt and bounded screenshots when available.',
     analyst_record_inspection: renderQueue
       ? 'Unavailable for background visual checks. Do not call this tool for queued work.'

@@ -36,6 +36,7 @@ export function createDispatcher({
   origin,
   launch,
   serve,
+  timeoutMs = 30_000,
 }) {
   const queue = createQueue();
   return {
@@ -75,7 +76,7 @@ export function createDispatcher({
               })();
             };
             const cancel = () => stop(new Error('cancelled_or_timeout'));
-            const timer = setTimeout(cancel, 30_000);
+            const timer = setTimeout(cancel, timeoutMs);
             signal?.addEventListener('abort', cancel, { once: true });
             child.on('error', () => stop(new Error('worker_failed')));
             child.on('close', () => {

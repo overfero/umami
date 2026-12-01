@@ -29,8 +29,10 @@ if [ -e "$work/runtime" ] || [ -L "$work/runtime" ]; then
   exit 2
 fi
 
-# Fail before downloads if the sandbox blocks a required syscall or the user is root.
-node scripts/ai/verifier/landlock-preflight.mjs --native-managed
+if [ "$(id -u)" -eq 0 ]; then
+  echo 'Run setup as the non-root application account.' >&2
+  exit 2
+fi
 if [ "$#" -eq 5 ]; then
   # The operator pre-provisions the locked playwright-core and browser bundle.
   # Offline mode never installs packages or downloads browser revisions.
@@ -41,5 +43,5 @@ else
   node deploy/analyst-verifier/node_modules/playwright-core/cli.js install --only-shell chromium
   node scripts/ai/verifier/stage-bubblewrap.mjs "$work/runtime" "$PLAYWRIGHT_BROWSERS_PATH" native-managed
 fi
-node scripts/ai/verifier/landlock-proof.mjs "$work/runtime" --native-managed
+node scripts/ai/verifier/landlock-proof.mjs "$work/runtime" --native-direct
 printf '\nNative worker proof passed. Configure the server with:\nAI_ANALYST_VERIFIER_LAUNCHER=native-managed\nAI_ANALYST_VERIFIER_RUNTIME=%s/runtime\n' "$work"

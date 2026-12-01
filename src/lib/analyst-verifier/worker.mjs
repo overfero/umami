@@ -39,7 +39,7 @@ export async function renderJob({
   timeoutMs = 30_000,
   transport,
 }) {
-  if (timeoutMs > 30_000 || timeoutMs <= 0) throw new Error('invalid_timeout');
+  if (timeoutMs > 60_000 || timeoutMs <= 0) throw new Error('invalid_timeout');
   if (!Array.isArray(expectedWidgets) || !expectedWidgets.length)
     throw new Error('missing_provenance');
   const deadline = AbortSignal.timeout(timeoutMs);

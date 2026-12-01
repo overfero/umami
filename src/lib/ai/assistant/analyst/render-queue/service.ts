@@ -7,6 +7,8 @@ import {
   isReadyRender,
   listChatRenders,
   readyRender,
+  releaseAssistantRender,
+  takeAssistantRender,
   unpackEvidence,
   type RenderEvidence,
 } from './store';
@@ -36,6 +38,36 @@ export async function chatVisualJobs(
     jobs.push({ id: row.id, status });
   }
   return jobs;
+}
+
+export async function deliverAssistantRender(
+  userId: string,
+  chatId: string,
+  id: string,
+  signal: AbortSignal,
+) {
+  if (!isAnalystRenderQueueEnabled() || !isAnalystVerifierEnabled()) return null;
+  const request = await readyRender(userId, chatId, id);
+  if (!request || !(await currentRenderTarget(request, signal))) return null;
+  const artifact = await takeAssistantRender(userId, chatId, id, signal);
+  if (!artifact) return null;
+  const release = () => releaseAssistantRender(userId, id, artifact.token);
+  try {
+    if (!(await currentRenderTarget(artifact, signal))) {
+      await release();
+      return null;
+    }
+    signal.throwIfAborted();
+    const images = unpackEvidence(artifact.evidence, artifact.pixels).map(image => ({
+      mime: image.mime,
+      data: image.bytes.toString('base64'),
+      hash: image.hash,
+    }));
+    return { receipt: artifact.evidence.receipt, images, release };
+  } catch (error) {
+    await release().catch(() => undefined);
+    throw error;
+  }
 }
 
 /** Owner-only server read seam; never a chat/API tool, URL, or bearer credential. The worker

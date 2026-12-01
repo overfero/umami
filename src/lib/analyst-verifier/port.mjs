@@ -86,13 +86,17 @@ export function createVerifierPort({ enabled, launcher, authorize, prepare, rend
   // Isolation is a property of the trusted launcher implementation, never of a callback shape.
   if (!isRestrictedLauncher(launcher)) return null;
   const { launch, origin } = launcher;
+  const nativeManaged = isRestrictedLauncher(launcher, 'native-managed');
   try {
     const parsed = new URL(origin);
     if (parsed.origin !== origin || parsed.protocol !== 'http:') throw new Error('invalid_origin');
   } catch {
     throw new Error('invalid_origin');
   }
-  const capabilities = createCapabilityStore({ authorize });
+  const capabilities = createCapabilityStore({
+    authorize,
+    ...(nativeManaged ? { sessionTtlMs: 60_000 } : {}),
+  });
   const artifacts = createArtifactStore({ authorize });
   const jobs = new Map();
   const dispatcher = createDispatcher({
@@ -102,6 +106,7 @@ export function createVerifierPort({ enabled, launcher, authorize, prepare, rend
     authorize,
     artifacts,
     launch,
+    ...(nativeManaged ? { timeoutMs: 60_000 } : {}),
     serve: createCanvasHandler({ capabilities, jobs, renderer }),
   });
   return {

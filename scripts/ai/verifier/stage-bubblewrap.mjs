@@ -219,6 +219,8 @@ function stage(target, browsers, backend, bundle) {
         `<?xml version="1.0"?><fontconfig><dir>${target}/root/fonts</dir><cachedir prefix="xdg">fontconfig</cachedir></fontconfig>\n`,
         { mode: 0o644 },
       );
+    }
+    if (backend === 'landlock') {
       const compiled = spawnSync(
         '/usr/bin/cc',
         [
@@ -230,7 +232,6 @@ function stage(target, browsers, backend, bundle) {
           '-fPIE',
           '-pie',
           '-Wl,-z,relro,-z,now',
-          ...(backend === 'native-managed' ? ['-DUMAMI_NATIVE_ONLY'] : []),
           `-DLANDLOCK_CHROME_PATH="browsers/${browser}/${shell}/chrome-headless-shell"`,
           '-o',
           join(scratch, 'landlock-guard'),

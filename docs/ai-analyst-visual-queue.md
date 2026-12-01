@@ -1,12 +1,14 @@
 # Analyst background visual checks (Tickets 01–04)
 
-`analyst_verify_render` queues the saved board revision and finishes the chat turn without preparing queries or rendering in that turn. Use the originating chat to see **queued**, **rendering**, **screenshot-ready**, **inspecting**, **inspected**, **inspection-failed**, **stale**, or **failed**. Render completion alone is never verification. The poll returns only job IDs and statuses, with `Cache-Control: private, no-store`; there is no screenshot URL. The inspection worker records a revision-scoped result in normal chat history whether or not a tab is open. It does not reopen the chat turn, write a Pi session, mutate the board, or certify its underlying data.
+`analyst_verify_render` queues the saved board revision and streams progress for up to 60 seconds while waiting for render, within the existing turn deadline. If rendering finishes in time and vision is attested for this build, the tool hands the screenshots to the same Assistant turn once, so the Assistant can assess them using the user's request and chat context. New chat jobs are not sent to the separate inspector. Closing the tab after enqueue does not retract the render job, but no images are replayed when the chat reopens. A render failure does not undo the saved board. `rendered` means screenshot delivery, not a certified inspection verdict. Use the originating chat to see **queued**, **rendering**, **screenshot-ready**, **inspecting**, **inspected**, **inspection-failed**, **stale**, or **failed**. Render completion alone is never verification. The poll returns only job IDs and statuses, with `Cache-Control: private, no-store`; there is no screenshot URL. The inspection worker records a revision-scoped result in normal chat history whether or not a tab is open. It does not reopen the chat turn, write a Pi session, mutate the board, or certify its underlying data.
 
 ## Configuration and rollback
 
 Use [native-managed](install-native.md) in a dedicated managed sandbox, or [Bubblewrap](ai-analyst-docker-free.md) on a supported Linux host. Docker and Landlock are not selectable application backends. Both supported modes share the background render and inspection contracts, but native-managed adds no OS filesystem or network isolation.
 
-### Inspection
+### Vision and legacy inspection
+
+For new Assistant turns, provision the image receipt and use the normal model gateway. The per-user slot stays held while that turn uses the images; the separate inspector and its 25-second provider deadline below apply to legacy jobs and the controlled regression fixture only.
 
 - Set `AI_ANALYST_INSPECTION_WORKER_ENABLED=true` on a long-lived built Node server to enable automatic inspection. It may be colocated with the renderer but does not need Docker. Inspection claims independently and takes over the same user's slot from the screenshot handoff; distinct users can be inspected concurrently across replicas. Leave the flag unset for screenshot-only behavior. A valid screenshot still holds that user's slot until inspection or work/evidence expiry.
 - Outside the controlled fixture, inspection additionally requires `AI_ENABLED=true`, the existing server-owned HTTPS gateway configuration (`AI_PROVIDER`, `AI_MODEL`, `AI_BASE_URL`, `AI_EGRESS_ORIGINS`, `AI_PROVIDER_KEY`, `AI_REASONING_LEVEL`), and a current `AI_IMAGE_PREFLIGHT_PATH` / `AI_IMAGE_PREFLIGHT_SHA256` operator attestation bound to the exact build, packaged policy and settings. No fallback provider or caller-chosen configuration. Provision only after checking the exact background multimodal contract with approved evidence; the synthetic run below is not a qualifying preflight. Configure host-level egress enforcement; matching an HTTPS origin and rejecting redirects is not a network sandbox.
@@ -26,7 +28,7 @@ Use [native-managed](install-native.md) in a dedicated managed sandbox, or [Bubb
 
 ### Recover one fenced render attempt
 
-Stop the affected app worker to prevent a paused process from later launching. Independently confirm its restricted runtime is fully gone (tear down the enclosing sandbox if the platform guard was lost), including any owned scratch. Do not infer this from lease age, job absence, a worker exit alone, or an empty process snapshot. Only after that proof and lease expiry, use the database operator role in the intended **primary queue schema**, not an app endpoint. Identify the exact `job_id`, `user_id`, and `lease_token` on the affected `analyst_render_slot` row. These are operational data; do not copy them into app logs or fixture reports.
+Stop the affected app worker to prevent a paused process from later launching. Independently confirm its restricted runtime is fully gone (tear down the enclosing sandbox if the native worker was killed or browser cleanup could not be confirmed), including any owned scratch. Do not infer this from lease age, job absence, a worker exit alone, or an empty process snapshot. Only after that proof and lease expiry, use the database operator role in the intended **primary queue schema**, not an app endpoint. Identify the exact `job_id`, `user_id`, and `lease_token` on the affected `analyst_render_slot` row. These are operational data; do not copy them into app logs or fixture reports.
 
 ```sql
 -- psql, with job_id, user_id, and lease_token set to the verified attempt.
@@ -41,7 +43,7 @@ RETURNING job_id;
 
 Never clear the table or release a slot by user, expiry, or phase alone. A later sweep may retry still-eligible work within the existing attempt budget; it cannot publish from the old token.
 
-`readScreenshotReady(userId, chatId, jobId, signal)` remains an owner-authorized server-only seam. The inspector uses a separate lease-fenced read and never exposes receipts or screenshots through the polling API.
+`readScreenshotReady(userId, chatId, jobId, signal)` remains an owner-authorized server-only seam. The Assistant render tool claims its own evidence once, clears the stored PNGs, and emits only metadata via the polling API. The inspector uses a separate lease-fenced read and never exposes receipts or screenshots through the polling API.
 
 ## Supervisor validation (disposable Codespace checkout only)
 

@@ -29,7 +29,7 @@ import {
   waitForFixtureReady,
 } from './startup.mjs';
 import { validateBubblewrapRuntime } from '../../../src/lib/analyst-verifier/bubblewrap.mjs';
-import { validateLandlockRuntime } from '../../../src/lib/analyst-verifier/landlock.mjs';
+import { validateNativeManagedRuntime } from '../../../src/lib/analyst-verifier/native-managed.mjs';
 
 export const FIXTURE_DATABASE =
   'postgresql://ai_synthetic@127.0.0.1:25432/ai_synthetic?schema=analyst_fixture';
@@ -219,6 +219,7 @@ export function fixtureEnv({
     ...(visualQueue && renderWorker && !flagsOff
       ? { AI_ANALYST_RENDER_WORKER_ENABLED: 'true' }
       : {}),
+    ...(visualQueue && inspect && !flagsOff ? { ANALYST_FIXTURE_BACKGROUND_INSPECTION: '1' } : {}),
     ...(visualQueue && renderWorker && inspect && !flagsOff
       ? { AI_ANALYST_INSPECTION_WORKER_ENABLED: 'true' }
       : {}),
@@ -267,7 +268,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   if (!piRoot && !flagsOff)
     throw new Error('AI_PI_ROOT (pinned Pi install) required for the offline turn');
   const verifierRuntime = nativeManaged
-    ? validateLandlockRuntime(nativeRuntime, { nativeManaged: true })
+    ? validateNativeManagedRuntime(nativeRuntime)
     : dockerFree
       ? validateBubblewrapRuntime(bubblewrapRuntime)
       : undefined;

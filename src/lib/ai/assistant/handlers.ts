@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { renderToolResponse } from '@/lib/ai/assistant/analyst/render-queue/chat-wait';
 import { resolveTurnImageCapability } from './image-context';
 import { parseRequest } from '@/lib/request';
 import {
@@ -202,7 +203,13 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
   // Trusted server decision; the request cannot opt in, select a task or a principal.
   const analyst = isAnalystEnabled();
   const renderQueue = isAnalystRenderQueueEnabled();
-  const imageCapability = analyst && !renderQueue ? await resolveTurnImageCapability() : undefined;
+  // Retain the old background contract only in the explicitly attested regression fixture.
+  const backgroundFixture =
+    renderQueue &&
+    process.env.AI_OFFLINE_FIXTURE !== undefined &&
+    process.env.ANALYST_FIXTURE_BACKGROUND_INSPECTION === '1';
+  const imageCapability = analyst ? await resolveTurnImageCapability() : undefined;
+  const assistantRenderDelivery = renderQueue && !backgroundFixture;
   const lifecycle = analyst ? await analystModules() : null;
   let scope: TaskScope | undefined;
   // Host-derived task status/phase; only emitted when the analyst flag bound a persisted task.
@@ -315,6 +322,8 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
         let readbackRevision: unknown;
         let verified = false;
         let visualPending = false;
+        let visualJobId: string | undefined;
+        let releaseVisualSlot: (() => Promise<number>) | undefined;
         // Legacy: fixed 5-minute wall clock. Analyst: 5 minutes of non-waiting execution.
         const timeout = analyst ? undefined : setTimeout(() => controller.abort(), 300000);
         if (analyst) arm(remainingAtPause);
@@ -340,6 +349,12 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
                   lifecycle &&
                   (lifecycle.ANALYST_TOOLS as readonly string[]).includes(name)
                 ) {
+                  if (name === 'analyst_verify_render' && releaseVisualSlot)
+                    return {
+                      ok: false,
+                      message:
+                        'Screenshots were already delivered in this turn. Request another render in a new turn.',
+                    };
                   emitTask(undefined, analystToolPhase(name) ?? undefined);
                   const outcome = await lifecycle.executeAnalystTool(
                     name as AnalystToolName,
@@ -351,6 +366,7 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
                       deps,
                       running: queryState,
                       imageCapability,
+                      assistantRenderDelivery,
                     },
                   );
                   // Completion evidence comes from host tool results, never the attempted phase.
@@ -400,12 +416,14 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
                   if (name === 'analyst_verify_render') {
                     const queued =
                       renderQueue && result?.ok === true && result?.status === 'queued';
-                    if (queued)
+                    if (queued) {
+                      visualJobId = result.jobId;
                       emit({
                         type: 'visual-job',
                         chatId,
                         job: { id: result.jobId, status: 'queued' },
                       });
+                    }
                     visualPending =
                       (queued && result.boardRevision === readbackRevision) ||
                       (result?.visualStatus === 'visual_pending' &&
@@ -416,6 +434,20 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
                       (args as any)?.boardId === readbackBoard &&
                       // Image capability absence is distinct from configured verifier failure.
                       ((!renderQueue && result?.ok === true) || visualPending);
+                    if (queued && assistantRenderDelivery && !releaseVisualSlot) {
+                      const render = await renderToolResponse(
+                        { userId, chatId, id: result.jobId },
+                        controller.signal,
+                        imageCapability,
+                        job => emit({ type: 'visual-job', chatId, job }),
+                        release => {
+                          releaseVisualSlot = release;
+                        },
+                      );
+                      return render.images
+                        ? new ImageToolResult(render.json, render.images)
+                        : render.json;
+                    }
                   }
                   if (name === 'analyst_record_inspection' && result?.ok !== true) verified = false;
                   // The tool may have persisted a lifecycle change (e.g. budget block); re-read it.
@@ -443,7 +475,13 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
           clearTimeout(timeout);
           clearTimeout(deadline);
           // A deadline stays resumable (blocked); only a user/client cancel cancels the task.
-          if (scope && lifecycle && failure === 'Cancelled' && !deadlineHit)
+          if (
+            scope &&
+            lifecycle &&
+            failure === 'Cancelled' &&
+            !deadlineHit &&
+            !(disconnected && visualJobId)
+          )
             await lifecycle
               .cancelTask(scope)
               .then(task => emitTask(task.status))
@@ -508,6 +546,7 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
           } catch {
             emit({ type: 'error', error: 'Unable to save assistant message', message });
           }
+          if (releaseVisualSlot) await releaseVisualSlot().catch(() => undefined);
           running.delete(chatId);
           finish();
           request.signal.removeEventListener('abort', disconnect);
