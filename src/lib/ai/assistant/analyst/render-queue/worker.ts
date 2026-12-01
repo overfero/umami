@@ -59,9 +59,13 @@ export async function runQueuedRender(
     });
     return checking;
   };
-  if (!(await authorized())) {
-    if (job.platformManaged || !signal.aborted)
-      await finishRender(job, { status: timeout.aborted ? 'failed' : 'stale' });
+  const allowed = await authorized().catch(error => {
+    if (!signal.aborted) throw error;
+    return false;
+  });
+  if (!allowed || signal.aborted) {
+    if (job.platformManaged || !shutdown.aborted)
+      await finishRender(job, { status: signal.aborted ? 'failed' : 'stale' });
     return;
   }
   let canvasPaused = false;
@@ -129,9 +133,10 @@ export async function runQueuedRender(
     await finishRender(job, { status: 'failed' });
     return;
   }
-  const authoritySignal = AbortSignal.any([signal, AbortSignal.timeout(6500)]);
+  const settlementSignal = job.platformManaged ? signal : shutdown;
+  const authoritySignal = AbortSignal.any([settlementSignal, AbortSignal.timeout(6500)]);
   const current =
-    !signal.aborted &&
+    !settlementSignal.aborted &&
     (await currentRenderTarget(job, authoritySignal).catch(error => {
       if (!authoritySignal.aborted) throw error;
       return false;
@@ -144,7 +149,9 @@ export async function runQueuedRender(
     job,
     current && !(signal.aborted && result.status === 'screenshot-ready')
       ? result
-      : { status: 'stale' },
+      : current && timeout.aborted
+        ? { status: 'failed' }
+        : { status: 'stale' },
   );
 }
 

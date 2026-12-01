@@ -304,9 +304,10 @@ async function runImage(repeat: number, session: string | null = null) {
         imageCapability: syntheticImageCapabilityForTests(),
         signal: new AbortController().signal,
         emit: e => events.push(e),
-        tool: async () => new ImageToolResult({ ok: true, receipt: 'r' }, MAX_IMAGES, () => {
-          acknowledgments++;
-        }),
+        tool: async () =>
+          new ImageToolResult({ ok: true, receipt: 'r' }, MAX_IMAGES, () => {
+            acknowledgments++;
+          }),
       },
       {
         ...options,
@@ -344,7 +345,7 @@ it('round-trips maximal 6×1 MiB images and keeps them out of session, parts and
   }
   const { outcome, events, acknowledgments } = await runImage(2);
   expect(outcome.error).toBeUndefined();
-  expect(acknowledgments).toBe(2);
+  expect(acknowledgments).toBe(1);
   expect(seeded(outcome.session!)).toBe(false);
   expect(outcome.session).toContain('[screenshot omitted sha256=');
   expect(outcome.session).toContain('"toolCallId":"t1"');

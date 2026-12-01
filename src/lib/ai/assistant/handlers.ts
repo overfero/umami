@@ -34,6 +34,7 @@ type Turn = {
   controller: AbortController;
   interaction: Interaction;
   explicitlyCancelled?: boolean;
+  scope?: TaskScope;
   /** Settles after the turn's terminal state (task + message) is persisted. */
   finished: Promise<void>;
 };
@@ -147,11 +148,35 @@ export async function cancel(request: Request, context: Context): Promise<Respon
   const result = await owned(request, context);
   if (result.response) return result.response;
   const turn = running.get(result.chatId);
-  if (turn?.userId === result.userId) {
-    turn.explicitlyCancelled = true;
-    turn.controller.abort();
-    // Respond only once the cancellation is durable, so a follow-up task read is not stale.
-    await turn.finished;
+  const local = turn?.userId === result.userId ? turn : undefined;
+  const taskId = result.body?.taskId;
+  if (taskId !== undefined && !z.uuid().safeParse(taskId).success)
+    return json({ error: 'Invalid task ID' }, 400);
+  if (local && taskId && local.scope?.taskId !== taskId)
+    return json({ error: 'No matching active turn' }, 409);
+  const scope =
+    local?.scope ??
+    (taskId && {
+      userId: result.userId,
+      chatId: result.chatId,
+      taskId,
+    });
+  if (scope && isAnalystEnabled()) {
+    try {
+      const { cancelTask, getTask } = await import('./analyst/task');
+      const task = await getTask(scope);
+      if (!task) return json({ error: 'No matching active task' }, 409);
+      if (task.status !== 'cancelled') await cancelTask(scope);
+    } catch {
+      return json({ error: 'Unable to cancel matching task' }, 409);
+    }
+  } else if (!local) {
+    return json({ error: 'No matching active turn' }, 409);
+  }
+  if (local) {
+    local.explicitlyCancelled = true;
+    local.controller.abort();
+    await local.finished;
   }
   return json({ ok: true });
 }
@@ -283,7 +308,7 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
   const queryState = { queries: 0 };
   let finish!: () => void;
   const finished = new Promise<void>(resolve => (finish = resolve));
-  const turn: Turn = { userId, controller, interaction, finished };
+  const turn: Turn = { userId, controller, interaction, finished, scope };
   running.set(chatId, turn);
   const disconnect = () => {
     disconnected = true;
@@ -330,6 +355,28 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
         // Legacy: fixed 5-minute wall clock. Analyst: 5 minutes of non-waiting execution.
         const timeout = analyst ? undefined : setTimeout(() => controller.abort(), 300000);
         if (analyst) arm(remainingAtPause);
+        const taskScope = scope;
+        let readingStop = false;
+        const stopPoll =
+          taskScope &&
+          lifecycle &&
+          setInterval(() => {
+            if (readingStop || controller.signal.aborted) return;
+            readingStop = true;
+            void lifecycle
+              .getTask(taskScope)
+              .then(persisted => {
+                if (persisted?.status === 'cancelled') {
+                  turn.explicitlyCancelled = true;
+                  controller.abort();
+                }
+              })
+              .catch(() => undefined)
+              .finally(() => {
+                readingStop = false;
+              });
+          }, 1000);
+        stopPoll?.unref();
         try {
           if (!chat.messages.some(message => message.role === 'user')) {
             const title = userMessage.text.slice(0, 60);
@@ -477,6 +524,7 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
           failure = 'Assistant failed';
         } finally {
           finishTurn(toolContext);
+          clearInterval(stopPoll);
           clearTimeout(timeout);
           clearTimeout(deadline);
           // A deadline stays resumable (blocked); only a user/client cancel cancels the task.
@@ -497,7 +545,10 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
               .then(result => {
                 if (result) emitTask('cancelled');
               })
-              .catch(() => undefined);
+              .catch(async () => {
+                const persisted = await lifecycle.getTask(taskScope).catch(() => null);
+                if (persisted?.status === 'cancelled') emitTask('cancelled');
+              });
           }
           // Done only after a successful data readback of a saved draft followed by an eligible
           // verification outcome (legacy receipt or data-verified / visual pending, including

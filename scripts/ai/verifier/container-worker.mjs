@@ -3,6 +3,7 @@
 // request is fulfilled through the host over this channel; anything else is aborted in-browser.
 import childProcess from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { chromium } from 'playwright-core';
 import { renderJob } from '../../../src/lib/analyst-verifier/worker.mjs';
 import { createArtifactStore } from '../../../src/lib/analyst-verifier/images.mjs';
@@ -55,11 +56,32 @@ let used = false;
 let browser;
 let browserProcess;
 let launched;
+let spawnPrevented = false;
 let killingBrowser;
+
+async function confirmGroupGone({ child, done }) {
+  await done;
+  // The leader's close is insufficient. Probe the numeric group without signaling it
+  // after reaping the leader: its ID could already refer to an unrelated group.
+  for (let attempt = 0; attempt < 20; attempt++) {
+    try {
+      process.kill(-child.pid, 0);
+    } catch (error) {
+      if (error.code === 'ESRCH') return;
+      throw error;
+    }
+    await sleep(50);
+  }
+  throw new Error('chromium_group_cleanup_unconfirmed');
+}
 
 function killOwnedBrowser() {
   if (!killingBrowser && launched) {
-    if (!launched.closed) {
+    if (
+      !launched.closed &&
+      launched.child.exitCode === null &&
+      launched.child.signalCode === null
+    ) {
       try {
         process.kill(-launched.child.pid, 'SIGKILL');
       } catch (error) {
@@ -78,7 +100,11 @@ async function launchNative() {
   childProcess.spawn = function (file, args, options) {
     if (!options?.detached || !args.includes('--remote-debugging-pipe'))
       return spawn.call(this, file, args, options);
-    if (controller.signal.aborted || launched) throw cancelled();
+    if (launched) throw new Error('unexpected_chromium_relaunch');
+    if (controller.signal.aborted) {
+      spawnPrevented = true;
+      throw cancelled();
+    }
     const child = spawn.call(this, file, args, options);
     if (!child.pid) return child;
     const attempt = { child, closed: false };
@@ -163,7 +189,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
       images: images.map(image => ({ mime: image.mime, data: image.bytes.toString('base64') })),
     };
   } catch (error) {
-    if (native && !browserProcess && !launched) process.exit(1);
+    if (native && !browserProcess && !launched && !spawnPrevented) process.exit(1);
     const code = [
       'browser_errors',
       'browser_crashed',
@@ -192,6 +218,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
       } else {
         await browser?.close();
       }
+      if (launched) await confirmGroupGone(launched);
     } catch {
       process.exit(1);
     }

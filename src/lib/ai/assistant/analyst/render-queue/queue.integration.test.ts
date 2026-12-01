@@ -622,6 +622,24 @@ test.skipIf(!enabled)(
   },
 );
 
+test.skipIf(!enabled)(
+  'an abandoned native render becomes failed without freeing its user slot',
+  async () => {
+    const first = await submit();
+    const waiting = await submit();
+    const job = await queue.claimRender({ platformManaged: true });
+    expect(job?.id).toBe(first.id);
+    await expireAttempt(first.id);
+    expect(await queue.claimRender()).toBeNull();
+    expect(await service.chatVisualJobs(userId, first.chatId, first.signal)).toEqual([
+      { id: first.id, status: 'failed' },
+    ]);
+    expect(await service.chatVisualJobs(userId, waiting.chatId, waiting.signal)).toEqual([
+      { id: waiting.id, status: 'queued' },
+    ]);
+  },
+);
+
 test.skipIf(!enabled)('publishes failed without releasing an unconfirmed render slot', async () => {
   const first = await submit();
   const job = await queue.claimRender({ platformManaged: true });

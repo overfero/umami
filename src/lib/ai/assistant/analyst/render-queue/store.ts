@@ -115,6 +115,13 @@ async function sweep(tx: Prisma.TransactionClient) {
        AND NOT EXISTS (SELECT 1 FROM analyst_render_slot slot WHERE slot.job_id = analyst_render_job.id
          AND slot.lease_token = analyst_render_job.lease_token
          AND (slot.cleanup_required OR slot.lease_until > transaction_timestamp()))`;
+  // Status can expire independently of the cleanup fence. A crashed host does not
+  // prove teardown; only the original attempt or platform recovery may clear its slot.
+  await tx.$executeRaw`UPDATE analyst_render_job j SET status = 'failed',
+    lease_token = NULL, lease_until = NULL
+    WHERE j.status = 'rendering' AND j.lease_until <= transaction_timestamp()
+      AND EXISTS (SELECT 1 FROM analyst_render_slot s WHERE s.job_id = j.id
+        AND s.lease_token = j.lease_token AND s.phase = 'render' AND s.cleanup_required)`;
   await sweepInspection(tx);
   await tx.$executeRaw`UPDATE analyst_render_job j SET status = 'failed'
     WHERE j.status = 'delivery-pending' AND NOT EXISTS (SELECT 1 FROM analyst_render_slot s

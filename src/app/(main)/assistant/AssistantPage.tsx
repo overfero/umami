@@ -102,6 +102,7 @@ export function AssistantPage() {
   const [visual, setVisual] = useState<{ chatId: string; jobs: VisualJob[] } | null>(null);
   const visualChatId = chat?.visualJobsEnabled ? chat.id : null;
   const controller = useRef<AbortController | null>(null);
+  const activeTarget = useRef<{ chatId: string; taskId?: string } | null>(null);
   const visualMessages = useRef(chat?.messages);
   useEffect(() => {
     visualMessages.current = chat?.messages;
@@ -221,18 +222,18 @@ export function AssistantPage() {
     }
   }
   async function stop() {
-    const id = chat?.id;
+    const target = activeTarget.current;
     const activeStream = controller.current;
-    if (id) {
-      try {
-        await request(ASSISTANT_API.cancel(id), 'POST');
-        // Cancel resolves after the host persisted the terminal task; reread it, never infer.
-        if (task?.taskId) void refreshTask(task.taskId);
-      } catch (e) {
-        setError((e as Error).message);
-      } finally {
-        activeStream?.abort();
-      }
+    if (!target) {
+      activeStream?.abort();
+      return;
+    }
+    try {
+      await request(ASSISTANT_API.cancel(target.chatId), 'POST', { taskId: target.taskId });
+      activeStream?.abort();
+      if (target.taskId) void refreshTask(target.taskId);
+    } catch (e) {
+      setError((e as Error).message);
     }
   }
   async function refreshTask(taskId: string) {
@@ -253,6 +254,7 @@ export function AssistantPage() {
     follow.current = true;
     const abort = new AbortController();
     controller.current = abort;
+    activeTarget.current = null;
     let active = chat;
     let messageId = `pending-${Date.now()}`;
     try {
@@ -261,7 +263,10 @@ export function AssistantPage() {
         updateSummary(summary);
         active = { ...summary, messages: [] };
       }
+      if (abort.signal.aborted) return;
       const id = active!.id;
+      const target: { chatId: string; taskId?: string } = { chatId: id };
+      activeTarget.current = target;
       setChat({
         ...active!,
         messages: [
@@ -308,6 +313,7 @@ export function AssistantPage() {
         }
         if (event.type === 'task') {
           taskId = event.taskId;
+          target.taskId = event.taskId;
           setTask(value => ({
             ...(value?.taskId === event.taskId ? value : {}),
             taskId: event.taskId,
@@ -372,6 +378,7 @@ export function AssistantPage() {
               ),
             },
         );
+      activeTarget.current = null;
       controller.current = null;
       if (taskId) void refreshTask(taskId);
       setBusy(false);

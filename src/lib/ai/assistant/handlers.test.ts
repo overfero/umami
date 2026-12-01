@@ -3,6 +3,8 @@ import { beforeEach, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   parse: vi.fn(),
   run: vi.fn(),
+  getTask: vi.fn(),
+  cancelTask: vi.fn(),
   store: {
     list: vi.fn(),
     get: vi.fn(),
@@ -18,6 +20,7 @@ vi.mock('./store', () => ({
   summary: (chat: any) => ({ id: chat.id, title: chat.title }),
 }));
 vi.mock('./runtime', () => ({ runAssistant: mocks.run }));
+vi.mock('./analyst/task', () => ({ getTask: mocks.getTask, cancelTask: mocks.cancelTask }));
 import { getSeries } from './analytics/results';
 import {
   cancel,
@@ -206,6 +209,24 @@ it('persists failed model output and emits exactly one terminal error', async ()
     error: 'Assistant model failed',
   });
 });
+it('persists an exact owned task cancellation without a local turn', async () => {
+  vi.stubEnv('AI_ANALYST_ENABLED', 'true');
+  try {
+    const taskId = '33333333-3333-4333-8333-333333333333';
+    const scope = { userId: 'user', chatId: id, taskId };
+    mocks.parse.mockResolvedValue({ auth: { user: { id: 'user' } }, body: { taskId } });
+    mocks.getTask.mockResolvedValue({ status: 'running' });
+    expect((await cancel(request(), context())).status).toBe(200);
+    expect(mocks.cancelTask).toHaveBeenCalledWith(scope);
+    mocks.cancelTask.mockClear();
+    mocks.getTask.mockResolvedValue(null);
+    expect((await cancel(request(), context())).status).toBe(409);
+    expect(mocks.cancelTask).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 it('client stream cancellation persists cancelled', async () => {
   mocks.run.mockImplementation(
     input =>
