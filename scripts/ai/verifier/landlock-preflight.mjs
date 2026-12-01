@@ -36,8 +36,11 @@ try {
       stdio: ['ignore', 'ignore', 'inherit'],
     },
   );
+  if (smoke.signal)
+    throw new Error(`Guard preflight terminated by ${smoke.signal}; check platform events`);
+  if (smoke.error) throw new Error('Guard preflight could not start or exceeded its deadline');
   if (smoke.status !== 0)
-    throw new Error('Landlock/seccomp or required platform process-control primitives unavailable');
+    throw new Error('Guard preflight failed; check the operation and errno above');
   console.log('Worker process-control preflight passed; not a render or cleanup proof.');
   if (process.argv[2] !== undefined && !platformManaged && !nativeManaged) {
     try {

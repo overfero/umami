@@ -70,14 +70,18 @@ function copy(source, dest, recursive = false) {
   } else throw new Error('Non-regular runtime input refused');
 }
 
-function libraryPaths(file) {
-  const output = spawnSync('/usr/bin/ldd', [file], { env: host, encoding: 'utf8', timeout: 5000 });
+function libraryPaths(file, libraryRoot) {
+  const env = libraryRoot ? { ...host, LD_LIBRARY_PATH: libraryRoot } : host;
+  const output = spawnSync('/usr/bin/ldd', [file], { env, encoding: 'utf8', timeout: 5000 });
   if (output.status !== 0 || output.stdout.includes('not found'))
     throw new Error(`Missing ELF dependencies for ${basename(file)}`);
   return output.stdout.split('\n').flatMap(line => {
     const name = /^\s*(?:\S+\s+=>\s+)?(\/\S+)\s/.exec(line)?.[1];
     if (!name) return [];
-    if (!/^\/(?:usr\/)?lib(?:64)?\//.test(name))
+    if (
+      !/^\/(?:usr\/)?lib(?:64)?\//.test(name) &&
+      !(libraryRoot && realpathSync(name).startsWith(`${libraryRoot}/`))
+    )
       throw new Error('Non-system ELF dependency refused');
     return [name];
   });
@@ -91,7 +95,18 @@ function readMetadata(path) {
   }
 }
 
-function stage(target, browsers, backend) {
+function bundleDirectory(path) {
+  if (
+    !isAbsolute(path) ||
+    realpathSync(path) !== path ||
+    !lstatSync(path).isDirectory() ||
+    /[:\r\n]/.test(path)
+  )
+    throw new Error('Use a canonical absolute bundle directory');
+  return path;
+}
+
+function stage(target, browsers, backend, bundle) {
   if (backend === 'bubblewrap') assertBubblewrapHost();
   else if (process.platform !== 'linux' || process.arch !== 'x64' || !process.getuid())
     throw new Error('Landlock staging requires an unprivileged Linux x86-64 account');
@@ -132,8 +147,9 @@ function stage(target, browsers, backend) {
     copy(pw, join(root, 'node_modules/playwright-core'), true);
     copy(join(browserTree, shell), join(root, 'browsers', browser, shell), true);
     const extras = ['libfontconfig.so.1', 'libnssckbi.so', 'libsoftokn3.so', 'libfreeblpriv3.so'];
-    const extraPaths = extras.map(name => `/usr/lib/x86_64-linux-gnu/${name}`);
+    const extraPaths = extras.map(name => join(bundle?.libs ?? '/usr/lib/x86_64-linux-gnu', name));
     const browserBin = join(browserTree, shell, 'chrome-headless-shell');
+    if (!(lstatSync(browserBin).mode & 0o111)) throw new Error('Headless Shell is not executable');
     const browserLibs = readdirSync(join(browserTree, shell)).filter(name =>
       /\.so(?:\.\d+)?$/.test(name),
     );
@@ -145,11 +161,13 @@ function stage(target, browsers, backend) {
         browserBin,
         ...extraPaths,
         ...browserLibs.map(name => join(browserTree, shell, name)),
-      ].flatMap(libraryPaths),
+      ].flatMap(file => libraryPaths(file, bundle?.libs)),
     ]);
     const names = new Map();
     for (const lib of libs) {
       const real = realpathSync(lib);
+      if (bundle && !real.startsWith(`${bundle.libs}/`) && !/^\/(?:usr\/)?lib(?:64)?\//.test(real))
+        throw new Error('Library symlink escapes approved dependency roots');
       const name = basename(lib);
       if (names.has(name) && names.get(name) !== real)
         throw new Error('Conflicting ELF dependencies');
@@ -162,7 +180,10 @@ function stage(target, browsers, backend) {
       'DejaVuSansMono.ttf',
       'DejaVuSerif.ttf',
     ])
-      copy(`/usr/share/fonts/truetype/dejavu/${name}`, join(root, 'fonts', name));
+      copy(
+        join(bundle?.fonts ?? '/usr/share/fonts/truetype/dejavu', name),
+        join(root, 'fonts', name),
+      );
     mkdirSync(join(root, 'etc'), { mode: 0o755 });
     mkdirSync(join(root, 'etc/fonts'), { mode: 0o755 });
     writeFileSync(join(root, 'etc/empty'), '', { mode: 0o644 });
@@ -233,15 +254,17 @@ function stage(target, browsers, backend) {
   }
 }
 
-const [target, browsers, backend = 'bubblewrap'] = process.argv.slice(2);
+const [target, browsers, backend = 'bubblewrap', libs, fonts, ...extra] = process.argv.slice(2);
 if (
   !target ||
   !browsers ||
   !['bubblewrap', 'landlock'].includes(backend) ||
-  process.argv.length > 5
+  extra.length ||
+  ((libs || fonts) && (backend !== 'landlock' || !libs || !fonts))
 )
   throw new Error(
-    'Usage: stage-bubblewrap.mjs /absolute/new-runtime /absolute/playwright-cache [bubblewrap|landlock]',
+    'Usage: stage-bubblewrap.mjs /absolute/new-runtime /absolute/playwright-cache [bubblewrap|landlock] [/absolute/library-dir /absolute/font-dir]',
   );
-stage(target, browsers, backend);
+const bundle = libs && { libs: bundleDirectory(libs), fonts: bundleDirectory(fonts) };
+stage(target, bundle ? bundleDirectory(browsers) : browsers, backend, bundle);
 console.log(`${backend} runtime staged; run the supported-host proof before use.`);

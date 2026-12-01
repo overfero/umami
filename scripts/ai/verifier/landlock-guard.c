@@ -6,7 +6,9 @@
 #ifndef LANDLOCK_CHROME_PATH
 #define LANDLOCK_CHROME_PATH "browsers/unstaged/chrome-headless-shell"
 #endif
+#include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <linux/audit.h>
 #include <linux/capability.h>
@@ -193,7 +195,14 @@ static int owned_children(void) {
     return open(path, O_RDONLY | O_CLOEXEC);
 }
 
-static void kill_owned_children(void) {
+#define WAIT_ALL_CHILDREN 0x40000000
+
+static int child_is_waitable(pid_t pid) {
+    siginfo_t info = {0};
+    return waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT | WAIT_ALL_CHILDREN) == 0;
+}
+
+static void kill_owned_children(int plain) {
     int fd = owned_children();
     if (fd < 0) return;
     char list[8192];
@@ -205,6 +214,13 @@ static void kill_owned_children(void) {
     for (char *p = list, *end; *p; p = end + 1) {
         long pid = strtol(p, &end, 10);
         if (pid <= 1 || *end != ' ') break;
+        if (pid > INT_MAX) break;
+        if (plain) {
+            // Only this single-threaded guard reaps its children. With SIGCHLD
+            // defaulted, a child confirmed by waitid cannot exit and recycle its PID here.
+            if (child_is_waitable((pid_t)pid)) kill((pid_t)pid, SIGKILL);
+            continue;
+        }
         int life = syscall(SYS_pidfd_open, pid, 0);
         if (life >= 0) {
             syscall(SYS_pidfd_send_signal, life, SIGKILL, NULL, 0);
@@ -215,25 +231,24 @@ static void kill_owned_children(void) {
 
 static int arm(int seconds);
 
-static int cleanup_platform(int life) {
+static int cleanup_platform(int life, int plain) {
     if (life >= 0) syscall(SYS_pidfd_send_signal, life, SIGKILL, NULL, 0);
     int budget = arm(2);
     if (budget < 0) return -1;
     struct pollfd timer = { .fd = budget, .events = POLLIN };
     int clean = 0;
-    const int wait_all_linux = 0x40000000; // Linux wait.h: include non-SIGCHLD clone children
     do {
         pid_t reaped;
         // Bound work per pass so continuous creation cannot postpone the deadline check.
         for (int i = 0; i < 256; ++i) {
-            reaped = waitpid(-1, NULL, WNOHANG | wait_all_linux);
+            reaped = waitpid(-1, NULL, WNOHANG | WAIT_ALL_CHILDREN);
             if (reaped < 0 && errno == ECHILD) { clean = 1; break; }
             if (reaped <= 0) break;
         }
         if (clean) break;
         // Exits during enumeration can make the proc snapshot incomplete. Repeat; only
         // waitpid(ECHILD), not an empty proc read, proves the owned tree is gone.
-        kill_owned_children();
+        kill_owned_children(plain);
     } while (poll(&timer, 1, 20) == 0);
     close(budget);
     return clean ? 0 : -1;
@@ -257,6 +272,26 @@ static int drop_caps(void) {
            syscall(SYS_capset, &header, &data);
 }
 
+static int close_extra_fds(int plain) {
+    if (!syscall(SYS_close_range, 3U, ~0U, 0)) return 0;
+    if (!plain || (errno != ENOSYS && errno != EINVAL)) return -1;
+    DIR *dir = opendir("/proc/self/fd");
+    if (!dir) return -1;
+    int own = dirfd(dir), error = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) { error = errno; break; }
+        char *end;
+        long fd = strtol(entry->d_name, &end, 10);
+        if (*end || fd < 3 || fd > INT_MAX || fd == own) continue;
+        if (close((int)fd) && errno != EINTR) { error = errno; break; }
+    }
+    if (closedir(dir) && !error) return -1;
+    if (error) { errno = error; return -1; }
+    return 0;
+}
+
 static int worker(int parent, const char *stage, const char *scratch, int platform, char **argv) {
     char node[4096], browser[4096], libs[4096], fonts[4096], conf[4096], browsers[4096];
     // The stager creates a fixed canonical browser entry with no symlinks.
@@ -269,7 +304,7 @@ static int worker(int parent, const char *stage, const char *scratch, int platfo
     snprintf(browsers, sizeof(browsers), "%s/browsers", stage);
     int plain = platform == 2;
     if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent ||
-        syscall(SYS_close_range, 3U, ~0U, 0) || chdir(stage) || clearenv() ||
+        close_extra_fds(plain) || chdir(stage) || clearenv() ||
         setenv("HOME", scratch, 1) || setenv("TMPDIR", scratch, 1) ||
         setenv("XDG_CACHE_HOME", scratch, 1) || setenv("XDG_CONFIG_HOME", scratch, 1) ||
         setenv("FONTCONFIG_FILE", fonts, 1) || setenv("FONTCONFIG_PATH", scratch, 1) ||
@@ -301,6 +336,11 @@ int main(int argc, char **argv) {
     if (getuid() == 0 || getuid() != geteuid() || getgid() != getegid()) {
         return preflight ? preflight_error("unprivileged uid/gid required", EPERM) : 125;
     }
+    // Exited children must remain waitable until this guard explicitly reaps them.
+    struct sigaction child_action = { .sa_handler = SIG_DFL };
+    sigemptyset(&child_action.sa_mask);
+    if (plain && sigaction(SIGCHLD, &child_action, NULL))
+        return preflight ? preflight_failed("SIGCHLD") : 125;
     if (!plain && abi() < 4) return preflight ? preflight_failed("Landlock ABI >= 4 required") : 125;
     if (preflight) {
         int platform = plain || !strcmp(argv[1], "--preflight-platform");
@@ -312,7 +352,7 @@ int main(int argc, char **argv) {
         if (prctl(PR_SET_CHILD_SUBREAPER, 1)) return preflight_failed("PR_SET_CHILD_SUBREAPER");
         if (prctl(PR_SET_PDEATHSIG, SIGTERM)) return preflight_failed("PR_SET_PDEATHSIG");
         if (setsid() == -1) return preflight_failed("setsid");
-        if (syscall(SYS_close_range, 3U, ~0U, 0)) return preflight_failed("close_range");
+        if (close_extra_fds(plain)) return preflight_failed("close extra fds");
         int timer = arm(2), ready[2];
         if (timer < 0 || pipe2(ready, O_CLOEXEC)) return preflight_failed("timer/pipe");
         close(timer);
@@ -321,22 +361,23 @@ int main(int argc, char **argv) {
         pid_t child = fork();
         if (child < 0) return preflight_failed("fork");
         if (child == 0) _exit(0);
-        int life_probe = syscall(SYS_pidfd_open, child, 0);
-        int pidfd_ok = life_probe >= 0 && syscall(SYS_pidfd_send_signal, life_probe, 0, NULL, 0) == 0;
+        int life_probe = plain ? -1 : syscall(SYS_pidfd_open, child, 0);
+        int identity_ok = plain ? child_is_waitable(child) :
+            life_probe >= 0 && syscall(SYS_pidfd_send_signal, life_probe, 0, NULL, 0) == 0;
         int saved_errno = errno;
         if (life_probe >= 0) close(life_probe);
         if (waitpid(child, NULL, 0) != child) return preflight_failed("waitpid");
-        if (!pidfd_ok) return preflight_error("pidfd", saved_errno);
+        if (!identity_ok) return preflight_error(plain ? "waitid" : "pidfd", saved_errno);
         if (limit(RLIMIT_CORE, 0) || limit(RLIMIT_FSIZE, 64 * 1024 * 1024) || limit(RLIMIT_NOFILE, 1024))
             return preflight_failed("rlimit");
         if (drop_caps()) return preflight_failed("clear capabilities");
         if (platform) {
             int children = owned_children();
-            int life = syscall(SYS_pidfd_open, getpid(), 0);
-            if (children < 0 || life < 0 || syscall(SYS_pidfd_send_signal, life, 0, NULL, 0))
+            int life = plain ? -1 : syscall(SYS_pidfd_open, getpid(), 0);
+            if (children < 0 || (!plain && (life < 0 || syscall(SYS_pidfd_send_signal, life, 0, NULL, 0))))
                 return preflight_failed("proc children or self pidfd");
             close(children);
-            close(life);
+            if (life >= 0) close(life);
         }
         if (plain) return 0;
         const struct { uint64_t fs, net; } rights = { (1ULL << 15) - 1, 3 };
@@ -365,7 +406,7 @@ int main(int argc, char **argv) {
         statfs(scratch, &tmp) || tmp.f_type != TMPFS_MAGIC) return 125;
     // In confined modes, protect the guard's control fds from the same-UID child.
     // Native-managed is for trusted workloads and does not provide that boundary.
-    if ((!plain && prctl(PR_SET_DUMPABLE, 0)) || syscall(SYS_close_range, 3U, ~0U, 0)) return 125;
+    if ((!plain && prctl(PR_SET_DUMPABLE, 0)) || close_extra_fds(plain)) return 125;
     int move = -1, killfd = -1;
     if (platform) {
         int children = owned_children();
@@ -392,10 +433,10 @@ int main(int argc, char **argv) {
     char pid[32];
     snprintf(pid, sizeof(pid), "%d", child);
     // Require a stable child identity before release; strict mode also charges it first.
-    int life = child > 0 ? syscall(SYS_pidfd_open, child, 0) : -1;
-    if (life < 0 || (!platform && write_control(move, pid)) || stopping || write_control(ready[1], "y")) {
+    int life = !plain && child > 0 ? syscall(SYS_pidfd_open, child, 0) : -1;
+    if (child <= 0 || (plain ? !child_is_waitable(child) : life < 0) || (!platform && write_control(move, pid)) || stopping || write_control(ready[1], "y")) {
         close(ready[1]); // a child not yet admitted sees EOF and cannot execute
-        if (platform && cleanup_platform(life)) return 126;
+        if (platform && cleanup_platform(life, plain)) return 126;
         if (!platform) cleanup_group(killfd, life);
         return 125;
     }
@@ -412,7 +453,7 @@ int main(int argc, char **argv) {
     if (platform) {
         // Only this trusted process assigns 126 (unconfirmed cleanup). The worker's
         // raw status must never masquerade as the guard's cleanup verdict.
-        if (cleanup_platform(life)) return 126;
+        if (cleanup_platform(life, plain)) return 126;
         if (!done) return 124;
         return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 125;
     }

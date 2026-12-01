@@ -1,6 +1,6 @@
 # Install Umami and the visual verifier without Docker
 
-Run Umami as a long-lived Node service with native or managed PostgreSQL. Use `native-managed` for a single Cloudera CML application sandbox. It runs the pinned Chromium Headless Shell without Docker, Landlock, seccomp rules from Umami, systemd, or nested namespaces. **There is no extra OS file or network isolation between the worker and Umami.** The worker runs as the same non-root account with a clean environment, private stdio, render deadlines and process cleanup. A clean environment and Playwright request filtering do not stop that account from reading accessible files or opening sockets. Use only a dedicated, trusted sandbox with platform-level resource and egress controls; do not allow arbitrary pages or unrelated workloads under the same account. Bubblewrap remains an explicit native option for hosts that support it. Unsupported settings or startup failures never trigger a fallback.
+Run Umami as a long-lived Node service with native or managed PostgreSQL. Use `native-managed` for a single managed sandbox, such as a Cloudera CML application runtime that passes the worker proof below. It runs the pinned Chromium Headless Shell without Docker, Landlock, seccomp rules from Umami, systemd, or nested namespaces. **There is no extra OS file or network isolation between the worker and Umami.** The worker runs as the same non-root account with a clean environment, private stdio, render deadlines and process cleanup. A clean environment and Playwright request filtering do not stop that account from reading accessible files or opening sockets. Use only a dedicated, trusted sandbox with platform-level resource and egress controls; do not allow arbitrary pages or unrelated workloads under the same account. Bubblewrap remains an explicit native option for hosts that support it. Unsupported settings or startup failures never trigger a fallback.
 
 ## 1. Check the environment
 
@@ -12,7 +12,9 @@ Run these commands from the release checkout **as the actual Umami account**, be
 node scripts/ai/verifier/landlock-preflight.mjs --native-managed
 ```
 
-This mode does not call `PR_SET_DUMPABLE`. It still requires Linux process supervision primitives such as child subreaping and pidfds. Run the proof in the exact Cloudera CML application runtime; a pass elsewhere does not qualify it. Do not bypass the preflight or expose the service as a fully working visual deployment if the worker fails qualification.
+`native-managed` does not require Landlock, `PR_SET_DUMPABLE`, or pidfds. It does require child subreaping, readable `/proc/self/task/<tid>/children` and `/proc/self/fd`, `waitid`, `waitpid`, and timerfds. If `close_range` is unavailable (`ENOSYS` or `EINVAL`), this mode closes inherited descriptors by enumerating its own `/proc/self/fd`. It signals only children confirmed by `waitid` without reaping them, and only `waitpid(ECHILD)` confirms the process tree is gone. A lost guard or unconfirmed cleanup still fences the attempt. Other guard modes do not use this compatibility path.
+
+Run the proof in the exact Cloudera CML application runtime; a pass elsewhere does not qualify it. Do not bypass the preflight or expose the service as a fully working visual deployment if the worker fails qualification. If the guard exits on `SIGKILL`, retain the timestamp and exit status and ask the platform operator to check the corresponding pod/node events; a successful retry does not explain the interruption.
 
 For the exact browser dependency list, after preflight run `npm ci --prefix deploy/analyst-verifier --ignore-scripts --no-audit --no-fund` and `node deploy/analyst-verifier/node_modules/playwright-core/cli.js install-deps --dry-run chromium`. Have the platform operator provision any missing libraries. Then stage and run the synthetic process cleanup and screenshot proof:
 
@@ -21,6 +23,17 @@ install -d -m 700 "$HOME/umami-runtime"
 work=$(mktemp -d "$HOME/umami-runtime/release.XXXXXXXX")
 sh scripts/ai/verifier/setup-native.sh "$work"
 ```
+
+### Offline staging for managed CML pods
+
+On a trusted provisioning host, prepare the exact locked `playwright-core` for `deploy/analyst-verifier/node_modules`, the matching Playwright Headless Shell cache (including `INSTALLATION_COMPLETE`), and a reviewed set of compatible ELF dependencies and fonts. Transfer them through an approved artifact channel and verify their published digests before use. The library directory must include `libfontconfig.so.1`, `libnssckbi.so`, `libsoftokn3.so`, and `libfreeblpriv3.so`; the font directory must contain regular `DejaVuSans.ttf`, `DejaVuSans-Bold.ttf`, `DejaVuSansMono.ttf`, and `DejaVuSerif.ttf` files. Use canonical absolute paths. Only point the stager at trusted inputs because `ldd` is used to resolve dependencies. This does not make a newer browser compatible with an older glibc: use a supported CML ML Runtime and do not swap in an arbitrary older browser.
+
+```sh
+sh scripts/ai/verifier/setup-native.sh "$work" --offline \
+  /absolute/browser-cache /absolute/library-dir /absolute/font-dir
+```
+
+This command runs no package installs or browser downloads. It still needs Node, a native compiler/toolchain with Linux UAPI headers, and `/usr/bin/ldd` in the pod. If those are absent, provision them in an approved ML Runtime. It does not make the separate application dependency install offline; transfer those dependencies through the approved mirror/cache as well. Test a saved synthetic board with known chart labels from CML, not just `/api/heartbeat`: drain the Assistant stream, confirm the queue job exists, check real desktop/narrow capture contents privately, and verify one inspection outcome in the originating chat.
 
 Keep the printed runtime path at that location. It contains no provider credentials. Use a new directory for each release and retain the old stage until its workers have drained.
 

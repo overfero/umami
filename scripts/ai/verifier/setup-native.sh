@@ -3,8 +3,8 @@
 set -eu
 umask 077
 
-if [ "$#" -ne 1 ]; then
-  echo 'Usage: sh scripts/ai/verifier/setup-native.sh /absolute/private/work-directory' >&2
+if [ "$#" -ne 1 ] && { [ "$#" -ne 5 ] || [ "$2" != '--offline' ]; }; then
+  echo 'Usage: sh scripts/ai/verifier/setup-native.sh /absolute/private/work-directory [--offline /browser-cache /library-dir /font-dir]' >&2
   exit 2
 fi
 
@@ -30,9 +30,15 @@ fi
 
 # Fail before downloads if the sandbox blocks a required syscall or the user is root.
 node scripts/ai/verifier/landlock-preflight.mjs --native-managed
-npm ci --prefix deploy/analyst-verifier --ignore-scripts --no-audit --no-fund
-export PLAYWRIGHT_BROWSERS_PATH="$work/browsers"
-node deploy/analyst-verifier/node_modules/playwright-core/cli.js install --only-shell chromium
-node scripts/ai/verifier/stage-bubblewrap.mjs "$work/runtime" "$PLAYWRIGHT_BROWSERS_PATH" landlock
+if [ "$#" -eq 5 ]; then
+  # The operator pre-provisions the locked playwright-core and browser bundle.
+  # Offline mode never installs packages or downloads browser revisions.
+  node scripts/ai/verifier/stage-bubblewrap.mjs "$work/runtime" "$3" landlock "$4" "$5"
+else
+  npm ci --prefix deploy/analyst-verifier --ignore-scripts --no-audit --no-fund
+  export PLAYWRIGHT_BROWSERS_PATH="$work/browsers"
+  node deploy/analyst-verifier/node_modules/playwright-core/cli.js install --only-shell chromium
+  node scripts/ai/verifier/stage-bubblewrap.mjs "$work/runtime" "$PLAYWRIGHT_BROWSERS_PATH" landlock
+fi
 node scripts/ai/verifier/landlock-proof.mjs "$work/runtime" --native-managed
 printf '\nNative worker proof passed. Configure the server with:\nAI_ANALYST_VERIFIER_LAUNCHER=native-managed\nAI_ANALYST_VERIFIER_RUNTIME=%s/runtime\n' "$work"
