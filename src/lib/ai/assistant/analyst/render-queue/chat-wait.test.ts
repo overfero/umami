@@ -41,10 +41,12 @@ it('returns failed immediately for a failed render', async () => {
 it('delivers images to the same tool call only with vision capability', async () => {
   service.chatVisualJobs.mockResolvedValue([{ id: 'job', status: 'screenshot-ready' }]);
   const release = vi.fn();
+  const renew = vi.fn();
   const images = [{ mime: 'image/png', hash: 'hash', data: 'fixture' }];
   service.deliverAssistantRender.mockResolvedValue({
     images,
     release,
+    renew,
     receipt: { boardRevision: 3 },
   });
   const scope = { userId: 'owner', chatId: 'chat', id: 'job' };
@@ -65,7 +67,7 @@ it('delivers images to the same tool call only with vision capability', async ()
     json: { ok: true, status: 'rendered', receipt: { boardRevision: 3 } },
     images,
   });
-  expect(onDelivery).toHaveBeenCalledExactlyOnceWith(release);
+  expect(onDelivery).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ release, renew }));
   expect(onChange).toHaveBeenLastCalledWith({ id: 'job', status: 'inspecting' });
 });
 

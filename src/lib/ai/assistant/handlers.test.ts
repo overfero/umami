@@ -61,7 +61,11 @@ it.each([getChat, renameChat, deleteChat, runTurn, reply, cancel])(
   async handler => {
     const response = await handler(request(), context('22222222-2222-2222-2222-222222222222'));
     expect(response.status).toBe(404);
-    expect(mocks.store.get).toHaveBeenCalledWith('user', '22222222-2222-2222-2222-222222222222');
+    expect(mocks.store.get).toHaveBeenCalledWith(
+      'user',
+      '22222222-2222-2222-2222-222222222222',
+      ...(handler === cancel ? [{ primary: true }] : []),
+    );
     expect(mocks.store.append).not.toHaveBeenCalled();
     expect(mocks.store.rename).not.toHaveBeenCalled();
     expect(mocks.store.delete).not.toHaveBeenCalled();

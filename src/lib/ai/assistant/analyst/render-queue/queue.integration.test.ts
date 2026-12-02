@@ -566,7 +566,9 @@ test.skipIf(!enabled)(
     ]);
     const next = await submit();
     expect(await queue.claimRender()).toBeNull();
+    expect(await delivery?.renew()).toBe(1);
     await delivery?.release(true);
+    expect(await delivery?.renew()).toBe(0);
     expect(await service.chatVisualJobs(userId, chatId, signal)).toEqual([
       { id, status: 'rendered' },
     ]);
@@ -599,6 +601,11 @@ test.skipIf(!enabled)('disconnect does not cancel an already enqueued task', asy
   expect(await prisma.client.analystTask.findFirst({ where: { id: claim.taskId } })).toMatchObject({
     status: 'running',
   });
+  await queue.finishRender(claim, { status: 'failed' });
+  expect(await queue.cancelDisconnectedRenderTask(claim)).toBe(1);
+  expect(await prisma.client.analystTask.findFirst({ where: { id: claim.taskId } })).toMatchObject({
+    status: 'cancelled',
+  });
 });
 
 test.skipIf(!enabled)(
@@ -615,6 +622,7 @@ test.skipIf(!enabled)(
     expect(await service.chatVisualJobs(userId, chatId, signal)).toEqual([
       { id, status: 'failed' },
     ]);
+    expect(await delivery?.renew()).toBe(0);
     await delivery?.release(true);
     expect(await service.chatVisualJobs(userId, chatId, signal)).toEqual([
       { id, status: 'failed' },

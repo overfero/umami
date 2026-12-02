@@ -6,6 +6,7 @@ const capability = vi.hoisted(() => ({ resolve: vi.fn() }));
 vi.mock('../image-context', () => ({ resolveTurnImageCapability: capability.resolve }));
 const mocks = vi.hoisted(() => ({
   db: null as any,
+  replicaChatMissing: false,
   deps: null as any,
   parse: vi.fn(),
   run: vi.fn(),
@@ -19,7 +20,8 @@ vi.mock('@/lib/prisma', () => ({
 vi.mock('@/lib/request', () => ({ parseRequest: mocks.parse }));
 vi.mock('../store', () => ({
   store: {
-    get: async (userId: string, id: string) =>
+    get: async (userId: string, id: string, options?: { primary?: boolean }) =>
+      (!mocks.replicaChatMissing || options?.primary) &&
       mocks.db.chats.find((c: any) => c.id === id && c.userId === userId)
         ? { id, title: 'Chat', messages: [], piSession: null }
         : null,
@@ -56,6 +58,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   capability.resolve.mockReturnValue(syntheticImageCapabilityForTests());
   mocks.db = createFakeDb();
+  mocks.replicaChatMissing = false;
   mocks.deps = null;
   mocks.db.chats.push({ id: CHAT, userId: USER });
   mocks.parse.mockResolvedValue({
@@ -282,12 +285,31 @@ it('cancels the task if the initiating request aborts during the initial message
   expect(mocks.run).not.toHaveBeenCalled();
 });
 
+it('settles startup abort even when the initial message append rejects', async () => {
+  const controller = new AbortController();
+  mocks.append.mockImplementationOnce(async () => {
+    controller.abort();
+    throw new Error('append failed');
+  });
+  const response = await runTurn(
+    new Request('http://localhost/api/ai', {
+      method: 'POST',
+      signal: controller.signal,
+    }),
+    context,
+  );
+  expect(response.status).toBe(500);
+  expect(mocks.db.tasks[0].status).toBe('cancelled');
+  expect(mocks.run).not.toHaveBeenCalled();
+});
+
 it('routes exact Stop to the primary even when the replica cannot see the task', async () => {
   mocks.run.mockResolvedValue({ session: null });
   await drain(await runTurn(request(), context));
   const taskId = mocks.db.tasks[0].id;
   const primary = mocks.db.prisma.client;
   const replicaRead = vi.fn().mockResolvedValue(null);
+  mocks.replicaChatMissing = true;
   mocks.db.prisma.client = {
     ...primary,
     $primary: () => primary,

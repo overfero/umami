@@ -52,14 +52,14 @@ const missing = () => json({ error: 'Chat not found' }, 404);
 const validTitle = (value: unknown): value is string =>
   typeof value === 'string' && !!value.trim() && value.trim().length <= 200;
 
-async function owned(request: Request, context: Context) {
+async function owned(request: Request, context: Context, { primary = false } = {}) {
   const parsed = await parseRequest(request);
   if (parsed.error) return { response: parsed.error() as Response };
   if (!parsed.auth?.user?.id) return { response: json({ error: 'Unauthorized' }, 401) };
   const userId = parsed.auth.user.id as string;
   const { chatId } = await context.params;
   if (!chatId || !/^[0-9a-f-]{36}$/i.test(chatId)) return { response: missing() };
-  const chat = await store.get(userId, chatId);
+  const chat = await (primary ? store.get(userId, chatId, { primary }) : store.get(userId, chatId));
   if (!chat) return { response: missing() };
   return { userId, chatId, chat, body: parsed.body, auth: parsed.auth };
 }
@@ -145,7 +145,7 @@ export async function reply(request: Request, context: Context): Promise<Respons
   return json({ ok: true });
 }
 export async function cancel(request: Request, context: Context): Promise<Response> {
-  const result = await owned(request, context);
+  const result = await owned(request, context, { primary: true });
   if (result.response) return result.response;
   const turn = running.get(result.chatId);
   const taskId = result.body?.taskId;
@@ -315,9 +315,25 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
     createdAt: new Date().toISOString(),
     text: body.message.trim(),
   };
+  const settleCancelledTask = async (taskScope: TaskScope) => {
+    if (!lifecycle) return;
+    try {
+      const settled =
+        disconnected && !turn.explicitlyCancelled && renderQueue
+          ? await (await import('./analyst/render-queue/store')).cancelDisconnectedRenderTask(
+              taskScope,
+            )
+          : await lifecycle.cancelTask(taskScope);
+      if (settled) emitTask('cancelled');
+    } catch {
+      const persisted = await lifecycle.getTask(taskScope, { primary: true }).catch(() => null);
+      if (persisted?.status === 'cancelled') emitTask('cancelled');
+    }
+  };
   try {
     await store.append(userId, chatId, userMessage);
   } catch {
+    if (scope && controller.signal.aborted) await settleCancelledTask(scope);
     running.delete(chatId);
     finish();
     request.signal.removeEventListener('abort', disconnect);
@@ -345,6 +361,7 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
         let visualPending = false;
         let releaseVisualSlot: ((delivered: boolean) => Promise<number>) | undefined;
         let visualDelivered = false;
+        let visualLeaseTimer: ReturnType<typeof setInterval> | undefined;
         // Legacy: fixed 5-minute wall clock. Analyst: 5 minutes of non-waiting execution.
         const timeout = analyst ? undefined : setTimeout(() => controller.abort(), 300000);
         if (analyst) arm(remainingAtPause);
@@ -483,8 +500,24 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
                         controller.signal,
                         imageCapability,
                         job => emit({ type: 'visual-job', chatId, job }),
-                        release => {
+                        ({ release, renew }) => {
                           releaseVisualSlot = release;
+                          let renewing = false;
+                          visualLeaseTimer = setInterval(() => {
+                            if (renewing || controller.signal.aborted) return;
+                            renewing = true;
+                            void renew()
+                              .then(
+                                count => {
+                                  if (count !== 1) controller.abort();
+                                },
+                                () => controller.abort(),
+                              )
+                              .finally(() => {
+                                renewing = false;
+                              });
+                          }, 15_000);
+                          visualLeaseTimer.unref();
                         },
                       );
                       return render.images
@@ -527,23 +560,7 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
             (failure === 'Cancelled' || controller.signal.aborted || turn.explicitlyCancelled) &&
             !deadlineHit
           ) {
-            const taskScope = scope;
-            const settle =
-              disconnected && !turn.explicitlyCancelled && renderQueue
-                ? import('./analyst/render-queue/store').then(m =>
-                    m.cancelDisconnectedRenderTask(taskScope),
-                  )
-                : lifecycle.cancelTask(taskScope);
-            await settle
-              .then(result => {
-                if (result) emitTask('cancelled');
-              })
-              .catch(async () => {
-                const persisted = await lifecycle
-                  .getTask(taskScope, { primary: true })
-                  .catch(() => null);
-                if (persisted?.status === 'cancelled') emitTask('cancelled');
-              });
+            await settleCancelledTask(scope);
           }
           // Done only after a successful data readback of a saved draft followed by an eligible
           // verification outcome (legacy receipt or data-verified / visual pending, including
@@ -605,6 +622,7 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
           } catch {
             emit({ type: 'error', error: 'Unable to save assistant message', message });
           }
+          clearInterval(visualLeaseTimer);
           if (releaseVisualSlot)
             await releaseVisualSlot(visualDelivered && !failure && !cancelled).catch(
               () => undefined,

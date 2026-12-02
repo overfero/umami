@@ -8,6 +8,7 @@ import {
   listChatRenders,
   readyRender,
   releaseAssistantRender,
+  renewAssistantRender,
   takeAssistantRender,
   unpackEvidence,
   type RenderEvidence,
@@ -64,7 +65,12 @@ export async function deliverAssistantRender(
       data: image.bytes.toString('base64'),
       hash: image.hash,
     }));
-    return { receipt: artifact.evidence.receipt, images, release };
+    return {
+      receipt: artifact.evidence.receipt,
+      images,
+      release,
+      renew: () => renewAssistantRender(userId, id, artifact.token),
+    };
   } catch (error) {
     await release(false).catch(() => undefined);
     throw error;

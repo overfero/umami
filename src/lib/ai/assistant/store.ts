@@ -18,11 +18,13 @@ export function summary(chat: any) {
 export const store = {
   list: (userId: string) =>
     prisma.client.aiChat.findMany({ where: { userId }, orderBy: { updatedAt: 'desc' } }),
-  get: (userId: string, id: string) =>
-    prisma.client.aiChat.findFirst({
+  get: (userId: string, id: string, { primary = false } = {}) => {
+    const client = prisma.client;
+    return (primary && '$primary' in client ? client.$primary() : client).aiChat.findFirst({
       where: { id, userId },
       include: { messages: { orderBy: { createdAt: 'asc' } } },
-    }),
+    });
+  },
   create: (userId: string, title: string) =>
     prisma.client.aiChat.create({ data: { id: randomUUID(), userId, title } }),
   rename: (userId: string, id: string, title: string) =>

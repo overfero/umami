@@ -41,7 +41,10 @@ export async function renderToolResponse(
   signal: AbortSignal,
   imageCapability: object | undefined,
   onChange: (job: VisualJob) => void,
-  onDelivery: (release: (delivered: boolean) => Promise<number>) => void,
+  onDelivery: (delivery: {
+    release: (delivered: boolean) => Promise<number>;
+    renew: () => Promise<number>;
+  }) => void,
 ) {
   const { userId, chatId, id } = scope;
   const { chatVisualJobs, deliverAssistantRender } = await import('./service');
@@ -55,7 +58,7 @@ export async function renderToolResponse(
   if (status === 'screenshot-ready' && !signal.aborted && canInspectImages(imageCapability)) {
     const delivery = await deliverAssistantRender(userId, chatId, id, signal);
     if (delivery) {
-      onDelivery(delivery.release);
+      onDelivery(delivery);
       onChange({ id, status: 'inspecting' });
       return {
         json: {

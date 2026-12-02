@@ -182,7 +182,9 @@ export function cancelDisconnectedRenderTask(scope: TaskScope) {
       WHERE task.id = ${scope.taskId}::uuid AND task.chat_id = ${scope.chatId}::uuid
         AND task.user_id = ${scope.userId}::uuid AND task.status IN ('running', 'awaiting_user', 'blocked')
         AND NOT EXISTS (SELECT 1 FROM analyst_render_job j WHERE j.task_id = task.id
-          AND j.chat_id = task.chat_id AND j.user_id = task.user_id)`);
+          AND j.chat_id = task.chat_id AND j.user_id = task.user_id
+          AND j.status IN ('queued', 'rendering', 'screenshot-ready', 'delivery-pending')
+          AND j.deadline_at > clock_timestamp() AND j.retain_until > clock_timestamp())`);
   });
 }
 
@@ -497,6 +499,15 @@ export function takeAssistantRender(
       token: slot.lease_token,
     };
   });
+}
+
+export function renewAssistantRender(userId: string, id: string, token: string) {
+  return transaction(tx =>
+    tx.$executeRaw(Prisma.sql`UPDATE analyst_render_slot
+    SET lease_until = clock_timestamp() + interval '5 minutes 10 seconds'
+    WHERE job_id = ${id}::uuid AND user_id = ${userId}::uuid AND lease_token = ${token}::uuid
+      AND phase = 'inspect' AND lease_until > clock_timestamp()`),
+  );
 }
 
 export function releaseAssistantRender(
