@@ -19,7 +19,7 @@ const spawn = cp.spawn;
 cp.spawn = function (file, args, options) {
   const child = spawn.call(this, file, args, options);
   if (options?.detached && args.includes('--remote-debugging-pipe') && child.pid) {
-    child.kill('SIGSTOP');
+    if (process.env.PROOF_PAUSE_CHROMIUM === '1') child.kill('SIGSTOP');
     process.stderr.write('paused ' + child.pid + '\\n');
   }
   return child;
@@ -28,15 +28,13 @@ cp.spawn = function (file, args, options) {
   for (const duringLaunch of [false, true]) {
     const worker = spawn(
       join(root, 'bin/node'),
-      [
-        ...(duringLaunch ? ['--require', preload] : []),
-        join(root, 'scripts/ai/verifier/container-worker.mjs'),
-      ],
+      ['--require', preload, join(root, 'scripts/ai/verifier/container-worker.mjs')],
       {
         env: {
           HOME: dir,
           TMPDIR: dir,
           LANG: 'C.UTF-8',
+          PROOF_PAUSE_CHROMIUM: duringLaunch ? '1' : '0',
           UMAMI_NATIVE_RENDER_WORKER: '1',
           PLAYWRIGHT_BROWSERS_PATH: join(root, 'browsers'),
           LD_LIBRARY_PATH: join(root, 'lib'),
@@ -54,18 +52,18 @@ cp.spawn = function (file, args, options) {
       const match = /^paused (\d+)$/.exec(line);
       if (match) {
         pid = Number(match[1]);
-        worker.stdin.write('{"type":"cancel"}\n');
+        if (duringLaunch) worker.stdin.write('{"type":"cancel"}\n');
       }
     });
     worker.stdin.write((duringLaunch ? '' : '{"type":"cancel"}\n') + '{"type":"job"}\n');
     try {
       const result = await Promise.race([closed, sleep(5000, null, { ref: false })]);
       assert.deepEqual(result, [0, null]);
-      assert.equal(JSON.parse(output).type, 'failure');
+      assert.deepEqual(JSON.parse(output), { type: 'failure', code: 'cancelled_or_timeout' });
       if (duringLaunch) {
         assert.ok(pid);
         assert.throws(() => process.kill(-pid, 0), { code: 'ESRCH' });
-      }
+      } else assert.equal(pid, undefined, 'cancelled request must spawn zero browsers');
     } finally {
       if (worker.exitCode === null && worker.signalCode === null) {
         if (pid) {

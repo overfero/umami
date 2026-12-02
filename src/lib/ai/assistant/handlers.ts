@@ -148,19 +148,12 @@ export async function cancel(request: Request, context: Context): Promise<Respon
   const result = await owned(request, context);
   if (result.response) return result.response;
   const turn = running.get(result.chatId);
-  const local = turn?.userId === result.userId ? turn : undefined;
   const taskId = result.body?.taskId;
   if (taskId !== undefined && !z.uuid().safeParse(taskId).success)
     return json({ error: 'Invalid task ID' }, 400);
-  if (local && taskId && local.scope?.taskId !== taskId)
-    return json({ error: 'No matching active turn' }, 409);
-  const scope =
-    local?.scope ??
-    (taskId && {
-      userId: result.userId,
-      chatId: result.chatId,
-      taskId,
-    });
+  const local =
+    turn?.userId === result.userId && (!taskId || turn.scope?.taskId === taskId) ? turn : undefined;
+  const scope = taskId ? { userId: result.userId, chatId: result.chatId, taskId } : local?.scope;
   if (scope && isAnalystEnabled()) {
     try {
       const { cancelTask, getTask } = await import('./analyst/task');

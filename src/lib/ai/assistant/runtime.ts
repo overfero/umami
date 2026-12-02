@@ -360,7 +360,7 @@ export async function runAssistantProcess(input: RuntimeInput, options: RuntimeO
         let acknowledged = false;
         let settled = false;
         let messageIndex = 0;
-        let acknowledgeRender: (() => void) | undefined;
+        const renderAcknowledgments = new Map<string, () => void>();
         let tools = 0;
         let bridges = 0;
         let bytes = 0;
@@ -471,6 +471,7 @@ export async function runAssistantProcess(input: RuntimeInput, options: RuntimeO
           } else if (value.type === 'tool_execution_end') {
             const part = toolParts.get(value.toolCallId);
             if (!part) throw new Error('Unknown tool completion');
+            const acknowledgeRender = renderAcknowledgments.get(part.id);
             if (part.name === 'analyst_verify_render' && acknowledgeRender) {
               if (
                 !value.isError &&
@@ -478,7 +479,7 @@ export async function runAssistantProcess(input: RuntimeInput, options: RuntimeO
                 value.result.content.some((block: { type?: string }) => block?.type === 'image')
               )
                 acknowledgeRender();
-              acknowledgeRender = undefined;
+              renderAcknowledgments.delete(part.id);
             }
             input.emit({
               type: 'part',
@@ -518,6 +519,12 @@ export async function runAssistantProcess(input: RuntimeInput, options: RuntimeO
                     request.name === 'analyst_verify_render' &&
                     canInspectImages(input.imageCapability)
                   ) {
+                    const part = toolParts.get(request.toolCallId);
+                    if (!part || part.name !== 'analyst_verify_render') {
+                      finish(new Error('Unbound image tool result'));
+                      return;
+                    }
+                    if (result.onDelivered) renderAcknowledgments.set(part.id, result.onDelivered);
                     imageAllowance += IMAGE_TRANSPORT_BYTES;
                     send({
                       type: 'extension_ui_response',
@@ -528,7 +535,6 @@ export async function runAssistantProcess(input: RuntimeInput, options: RuntimeO
                         images: result.images.map(i => ({ mimeType: i.mime, data: i.data })),
                       }),
                     });
-                    acknowledgeRender = result.onDelivered;
                   } else
                     send({
                       type: 'extension_ui_response',

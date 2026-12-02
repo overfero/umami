@@ -497,9 +497,13 @@ export default function (pi) {
         descriptions[name] ??
         `Umami assistant ${name}. Host validates authorization and waits for the user's confirmation of destructive operations.`,
       parameters: parameters[name],
-      async execute(_id, args, signal, _update, ctx) {
+      async execute(toolCallId, args, signal, _update, ctx) {
         if (signal?.aborted) throw new Error('Cancelled');
-        const payload = JSON.stringify({ name, args });
+        const payload = JSON.stringify({
+          name,
+          args,
+          ...(name === 'analyst_verify_render' && { toolCallId }),
+        });
         if (Buffer.byteLength(payload) > 32768) throw new Error('Arguments too large');
         const value = await ctx.ui.input('umami-assistant-tool', payload);
         if (value === undefined) throw new Error('Host denied tool');

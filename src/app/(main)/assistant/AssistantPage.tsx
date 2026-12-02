@@ -233,7 +233,8 @@ export function AssistantPage() {
       activeStream?.abort();
       if (target.taskId) void refreshTask(target.taskId);
     } catch (e) {
-      setError((e as Error).message);
+      if (!target.taskId) activeStream?.abort();
+      else setError((e as Error).message);
     }
   }
   async function refreshTask(taskId: string) {

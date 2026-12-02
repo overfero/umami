@@ -200,7 +200,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
     ].includes(error?.message)
       ? error.message
       : 'render_unavailable';
-    response = { type: 'failure', code };
+    response = { type: 'failure', code: controller.signal.aborted ? 'cancelled_or_timeout' : code };
   } finally {
     try {
       if (browserProcess) {

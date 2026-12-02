@@ -207,6 +207,9 @@ createInterface({ input: process.stdin }).on('line', async line => {
     emit({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'analyst_verify_render', args: { boardId: 'b' } });
     const { content } = await verify.execute('t1', { boardId: 'b' }, new AbortController().signal, null, { ui });
     if (!content.some(c => c.type === 'image')) { emit({ type: 'extension_error' }); return; }
+    // A sibling render completes after the image envelope arrives but before its own completion.
+    emit({ type: 'tool_execution_start', toolCallId: 'sibling', toolName: 'analyst_verify_render', args: {} });
+    emit({ type: 'tool_execution_end', toolCallId: 'sibling', toolName: 'analyst_verify_render', result: { content: [{ type: 'text', text: 'pending' }] }, isError: false });
     for (let i = 0; i < ${repeat}; i++) emit({ type: 'message_update', message: { role: 'toolResult', content } });
     appendFileSync(session, JSON.stringify({ type: 'message', message: { role: 'toolResult', toolCallId: 't1', content } }) + '\\n');
     emit({ type: 'tool_execution_end', toolCallId: 't1', toolName: 'analyst_verify_render', result: { content }, isError: false });

@@ -5767,6 +5767,7 @@ export interface operations {
               | 'queued'
               | 'rendering'
               | 'screenshot-ready'
+              | 'rendered'
               | 'inspecting'
               | 'inspected'
               | 'inspection-failed'
