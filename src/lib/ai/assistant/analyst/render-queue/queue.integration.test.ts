@@ -638,6 +638,32 @@ test.skipIf(!enabled).each(['rendering', 'screenshot-ready', 'delivery-pending']
 );
 
 test.skipIf(!enabled)(
+  'expired final legacy inspection does not shield disconnect before sweep',
+  async () => {
+    const { id } = await submit();
+    const render = (await queue.claimRender())!;
+    expect(render.id).toBe(id);
+    await queue.finishRender(render, syntheticEvidence(render));
+    const { Prisma } = await import('@/generated/prisma/client');
+    await prisma.client.$executeRaw(Prisma.sql`UPDATE analyst_render_job
+    SET inspection_attempts = 2 WHERE id = ${id}::uuid`);
+    const { claimInspection } = await import('./inspection-store');
+    expect(await claimInspection()).toMatchObject({ id, settlementOnly: true });
+    expect(await queue.cancelDisconnectedRenderTask(render)).toBe(0);
+    await prisma.client.$executeRaw(Prisma.sql`UPDATE analyst_render_job
+    SET inspection_until = clock_timestamp() - interval '1 second' WHERE id = ${id}::uuid`);
+    expect(await queue.cancelDisconnectedRenderTask(render)).toBe(1);
+    const [row] = await prisma.client.$queryRaw<
+      { status: string; phase: string; fresh: boolean }[]
+    >(
+      Prisma.sql`SELECT j.status, s.phase, j.artifact_until > clock_timestamp() AS fresh
+      FROM analyst_render_job j JOIN analyst_render_slot s ON s.job_id = j.id WHERE j.id = ${id}::uuid`,
+    );
+    expect(row).toEqual({ status: 'screenshot-ready', phase: 'inspect', fresh: true });
+  },
+);
+
+test.skipIf(!enabled)(
   'an expired unacknowledged screenshot is never reported rendered',
   async () => {
     const { id, chatId, signal } = await submit(userId, true);

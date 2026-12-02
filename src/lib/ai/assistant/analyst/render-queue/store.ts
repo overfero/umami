@@ -192,7 +192,12 @@ export function cancelDisconnectedRenderTask(scope: TaskScope) {
               j.status = 'queued'
               OR (j.status = 'rendering' AND j.lease_until > statement_timestamp()
                 AND (j.native_render_until IS NULL OR j.native_render_until > statement_timestamp()))
-              OR (j.status = 'screenshot-ready' AND j.artifact_until > statement_timestamp())
+              OR (j.status = 'screenshot-ready' AND j.artifact_until > statement_timestamp()
+                AND (j.assistant_delivery OR j.inspection_attempts < 3 OR (
+                  j.inspection_until > statement_timestamp() AND EXISTS (
+                    SELECT 1 FROM analyst_render_slot s WHERE s.job_id = j.id AND s.user_id = j.user_id
+                      AND s.phase = 'inspect' AND s.lease_token = j.inspection_token
+                      AND s.lease_until > statement_timestamp()))))
             ))
           ))`);
   });
