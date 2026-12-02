@@ -227,6 +227,24 @@ it('persists an exact owned task cancellation without a local turn', async () =>
   }
 });
 
+it('does not abort a different local turn when stopping an exact remote task', async () => {
+  vi.stubEnv('AI_ANALYST_ENABLED', 'true');
+  const running = (globalThis as any)[Symbol.for('umami.assistant.runningTurns')];
+  const controller = new AbortController();
+  running.set(id, { userId: 'user', scope: { taskId: 'old-task' }, controller });
+  try {
+    const taskId = '33333333-3333-4333-8333-333333333333';
+    mocks.parse.mockResolvedValue({ auth: { user: { id: 'user' } }, body: { taskId } });
+    mocks.getTask.mockResolvedValue({ status: 'running' });
+    expect((await cancel(request(), context())).status).toBe(200);
+    expect(mocks.cancelTask).toHaveBeenCalledWith({ userId: 'user', chatId: id, taskId });
+    expect(controller.signal.aborted).toBe(false);
+  } finally {
+    running.delete(id);
+    vi.unstubAllEnvs();
+  }
+});
+
 it('client stream cancellation persists cancelled', async () => {
   mocks.run.mockImplementation(
     input =>

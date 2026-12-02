@@ -222,19 +222,15 @@ export function AssistantPage() {
     }
   }
   async function stop() {
-    const target = activeTarget.current;
-    const activeStream = controller.current;
-    if (!target) {
-      activeStream?.abort();
-      return;
-    }
     try {
-      await request(ASSISTANT_API.cancel(target.chatId), 'POST', { taskId: target.taskId });
-      activeStream?.abort();
-      if (target.taskId) void refreshTask(target.taskId);
+      const taskId = await stopAssistantStream(
+        activeTarget.current,
+        controller.current,
+        (chatId, taskId) => request(ASSISTANT_API.cancel(chatId), 'POST', { taskId }),
+      );
+      if (taskId) void refreshTask(taskId);
     } catch (e) {
-      if (!target.taskId) activeStream?.abort();
-      else setError((e as Error).message);
+      setError((e as Error).message);
     }
   }
   async function refreshTask(taskId: string) {
@@ -759,6 +755,18 @@ function InlineChart({ children }: { children: React.ReactNode }) {
 }
 
 // Model-generated navigation is restricted to same-origin app paths, not external URLs.
+/** Never send taskless Stop to a replica that might own a different turn. */
+export async function stopAssistantStream(
+  target: { chatId: string; taskId?: string } | null,
+  stream: AbortController | null,
+  cancelTask: (chatId: string, taskId: string) => Promise<unknown>,
+) {
+  const taskId = target?.taskId;
+  if (taskId && target) await cancelTask(target.chatId, taskId);
+  stream?.abort();
+  return taskId;
+}
+
 type TaskView = {
   taskId: string;
   status: AnalystTaskStatus;

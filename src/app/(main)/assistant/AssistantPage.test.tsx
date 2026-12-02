@@ -1,12 +1,37 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { applyAssistantEvent } from '@/lib/ai/assistant/protocol';
-import { Activity, historyGroup, Part, TaskPanel } from './AssistantPage';
+import { Activity, historyGroup, Part, stopAssistantStream, TaskPanel } from './AssistantPage';
 import { readAssistantStream } from './stream';
 
 vi.mock('../boards/[boardId]/BoardComponentRenderer', () => ({
   BoardComponentRenderer: ({ config }: any) => <div>{config.type}</div>,
 }));
+
+describe('assistant Stop', () => {
+  it.each([null, { chatId: 'new-chat' }])(
+    'aborts startup without a taskless cancel: %j',
+    async target => {
+      const stream = new AbortController();
+      const cancel = vi.fn();
+      const stopped = stopAssistantStream(target, stream, cancel);
+      if (target) Object.assign(target, { taskId: 'late-task' });
+      expect(stream.signal.aborted).toBe(true);
+      expect(await stopped).toBeUndefined();
+      expect(cancel).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps streaming when the exact task cannot be cancelled', async () => {
+    const stream = new AbortController();
+    const cancel = vi.fn().mockRejectedValue(new Error('409'));
+    await expect(
+      stopAssistantStream({ chatId: 'chat', taskId: 'task' }, stream, cancel),
+    ).rejects.toThrow('409');
+    expect(cancel).toHaveBeenCalledWith('chat', 'task');
+    expect(stream.signal.aborted).toBe(false);
+  });
+});
 
 describe('assistant timeline', () => {
   const reply = vi.fn();
