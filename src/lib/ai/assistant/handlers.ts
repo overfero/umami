@@ -157,7 +157,7 @@ export async function cancel(request: Request, context: Context): Promise<Respon
   if (scope && isAnalystEnabled()) {
     try {
       const { cancelTask, getTask } = await import('./analyst/task');
-      const task = await getTask(scope);
+      const task = await getTask(scope, { primary: true });
       if (!task) return json({ error: 'No matching active task' }, 409);
       if (task.status !== 'cancelled') await cancelTask(scope);
     } catch {
@@ -357,7 +357,7 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
             if (readingStop || controller.signal.aborted) return;
             readingStop = true;
             void lifecycle
-              .getTask(taskScope)
+              .getTask(taskScope, { primary: true })
               .then(persisted => {
                 if (persisted?.status === 'cancelled') {
                   turn.explicitlyCancelled = true;
@@ -524,7 +524,7 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
           if (
             scope &&
             lifecycle &&
-            (failure === 'Cancelled' || turn.explicitlyCancelled) &&
+            (failure === 'Cancelled' || controller.signal.aborted || turn.explicitlyCancelled) &&
             !deadlineHit
           ) {
             const taskScope = scope;
@@ -539,7 +539,9 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
                 if (result) emitTask('cancelled');
               })
               .catch(async () => {
-                const persisted = await lifecycle.getTask(taskScope).catch(() => null);
+                const persisted = await lifecycle
+                  .getTask(taskScope, { primary: true })
+                  .catch(() => null);
                 if (persisted?.status === 'cancelled') emitTask('cancelled');
               });
           }
@@ -610,12 +612,10 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
           running.delete(chatId);
           finish();
           request.signal.removeEventListener('abort', disconnect);
-          if (!disconnected) {
-            try {
-              output.close();
-            } catch {
-              /* Client already closed. */
-            }
+          try {
+            output.close();
+          } catch {
+            /* Client already closed. */
           }
         }
       })();

@@ -265,6 +265,40 @@ it('cancel resolves only after the cancelled task and message are persisted', as
   await drain(response);
 });
 
+it('cancels the task if the initiating request aborts during the initial message write', async () => {
+  const controller = new AbortController();
+  mocks.append.mockImplementationOnce(async () => {
+    controller.abort();
+  });
+  const response = await runTurn(
+    new Request('http://localhost/api/ai', {
+      method: 'POST',
+      signal: controller.signal,
+    }),
+    context,
+  );
+  await drain(response);
+  expect(mocks.db.tasks[0].status).toBe('cancelled');
+  expect(mocks.run).not.toHaveBeenCalled();
+});
+
+it('routes exact Stop to the primary even when the replica cannot see the task', async () => {
+  mocks.run.mockResolvedValue({ session: null });
+  await drain(await runTurn(request(), context));
+  const taskId = mocks.db.tasks[0].id;
+  const primary = mocks.db.prisma.client;
+  const replicaRead = vi.fn().mockResolvedValue(null);
+  mocks.db.prisma.client = {
+    ...primary,
+    $primary: () => primary,
+    analystTask: { ...primary.analystTask, findFirst: replicaRead },
+  };
+  mocks.parse.mockResolvedValue({ auth: { user: { id: USER } }, body: { taskId } });
+  expect((await cancel(request(), context)).status).toBe(200);
+  expect(mocks.db.tasks[0].status).toBe('cancelled');
+  expect(replicaRead).not.toHaveBeenCalled();
+});
+
 const BOARD = '55555555-5555-4555-8555-555555555555';
 const ANALYSIS = '66666666-6666-4666-8666-666666666666';
 // Persisted saved draft + data deps; the host, not the model, decides what counts as evidence.

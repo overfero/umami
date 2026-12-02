@@ -281,8 +281,13 @@ async function openTask(
   }
 }
 
-export async function getTask(scope: TaskScope): Promise<Task | null> {
-  const row = await prisma.client.analystTask.findFirst({
+function taskClient(primary: boolean) {
+  const client = prisma.client;
+  return primary && '$primary' in client ? client.$primary() : client;
+}
+
+export async function getTask(scope: TaskScope, { primary = false } = {}): Promise<Task | null> {
+  const row = await taskClient(primary).analystTask.findFirst({
     where: { id: scope.taskId, userId: scope.userId, chatId: scope.chatId },
   });
   return row ? parse(row) : null;
@@ -309,9 +314,11 @@ export async function listChatTaskIds(userId: string, chatId: string): Promise<s
 export async function updateTask(
   scope: TaskScope,
   change: (task: Task) => TaskState | { state: TaskState; error: Error },
+  { primary = false } = {},
 ): Promise<Task> {
+  const client = taskClient(primary);
   for (let attempt = 0; attempt < 5; attempt++) {
-    const row = await prisma.client.analystTask.findFirst({
+    const row = await client.analystTask.findFirst({
       where: { id: scope.taskId, userId: scope.userId, chatId: scope.chatId },
     });
     if (!row) throw new TaskError('not_found', 'Task not found');
@@ -321,7 +328,7 @@ export async function updateTask(
     const result = change(parse(row));
     const { state, error } = 'state' in result ? result : { state: result, error: undefined };
     const data = serialize(state);
-    const { count } = await prisma.client.analystTask.updateMany({
+    const { count } = await client.analystTask.updateMany({
       where: {
         id: scope.taskId,
         userId: scope.userId,
@@ -447,5 +454,7 @@ export function completeTask(scope: TaskScope) {
   );
 }
 export function cancelTask(scope: TaskScope) {
-  return updateTask(scope, task => ({ ...task, status: 'cancelled', pausedAt: null }));
+  return updateTask(scope, task => ({ ...task, status: 'cancelled', pausedAt: null }), {
+    primary: true,
+  });
 }
