@@ -183,8 +183,18 @@ export function cancelDisconnectedRenderTask(scope: TaskScope) {
         AND task.user_id = ${scope.userId}::uuid AND task.status IN ('running', 'awaiting_user', 'blocked')
         AND NOT EXISTS (SELECT 1 FROM analyst_render_job j WHERE j.task_id = task.id
           AND j.chat_id = task.chat_id AND j.user_id = task.user_id
-          AND j.status IN ('queued', 'rendering', 'screenshot-ready', 'delivery-pending')
-          AND j.deadline_at > clock_timestamp() AND j.retain_until > clock_timestamp())`);
+          AND j.retain_until > statement_timestamp()
+          AND (
+            (j.status = 'delivery-pending' AND EXISTS (
+              SELECT 1 FROM analyst_render_slot s WHERE s.job_id = j.id AND s.user_id = j.user_id
+                AND s.phase = 'inspect' AND s.lease_until > statement_timestamp()))
+            OR (j.deadline_at > statement_timestamp() AND (
+              j.status = 'queued'
+              OR (j.status = 'rendering' AND j.lease_until > statement_timestamp()
+                AND (j.native_render_until IS NULL OR j.native_render_until > statement_timestamp()))
+              OR (j.status = 'screenshot-ready' AND j.artifact_until > statement_timestamp())
+            ))
+          ))`);
   });
 }
 

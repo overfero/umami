@@ -608,6 +608,35 @@ test.skipIf(!enabled)('disconnect does not cancel an already enqueued task', asy
   });
 });
 
+test.skipIf(!enabled).each(['rendering', 'screenshot-ready', 'delivery-pending'] as const)(
+  'disconnect cancels when the retained %s job expired without a sweep',
+  async phase => {
+    const { id, chatId, signal } = await submit(userId, true);
+    const claim = (await queue.claimRender({ platformManaged: true }))!;
+    expect(claim.id).toBe(id);
+    if (phase !== 'rendering') await queue.finishRender(claim, syntheticEvidence(claim));
+    if (phase === 'delivery-pending') {
+      expect(await service.deliverAssistantRender(userId, chatId, id, signal)).not.toBeNull();
+    }
+    expect(await queue.cancelDisconnectedRenderTask(claim)).toBe(0);
+    const { Prisma } = await import('@/generated/prisma/client');
+    const past = Prisma.sql`clock_timestamp() - interval '1 second'`;
+    const expire =
+      phase === 'rendering'
+        ? Prisma.sql`UPDATE analyst_render_job SET native_render_until = ${past} WHERE id = ${id}::uuid`
+        : phase === 'screenshot-ready'
+          ? Prisma.sql`UPDATE analyst_render_job SET artifact_until = ${past} WHERE id = ${id}::uuid`
+          : Prisma.sql`UPDATE analyst_render_slot SET lease_until = ${past} WHERE job_id = ${id}::uuid`;
+    expect(await prisma.client.$executeRaw(expire)).toBe(1);
+    expect(await queue.cancelDisconnectedRenderTask(claim)).toBe(1);
+    const [job] = await prisma.client.$queryRaw<{ status: string; cleanup_required: boolean }[]>(
+      Prisma.sql`SELECT j.status, s.cleanup_required FROM analyst_render_job j
+        JOIN analyst_render_slot s ON s.job_id = j.id WHERE j.id = ${id}::uuid`,
+    );
+    expect(job).toEqual({ status: phase, cleanup_required: phase === 'rendering' });
+  },
+);
+
 test.skipIf(!enabled)(
   'an expired unacknowledged screenshot is never reported rendered',
   async () => {
