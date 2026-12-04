@@ -53,7 +53,6 @@ test('CLI against disposable real Next handlers + unique owned PostgreSQL proves
             port,
             nonce,
             piRoot: undefined,
-            verifier: false,
             flagsOff: true,
             databaseUrl,
           }),

@@ -3,17 +3,13 @@ export function isAnalystEnabled(): boolean {
   return process.env.AI_ANALYST_ENABLED === 'true';
 }
 
-/** Verifier opt-in never substitutes for an explicitly isolated launcher. */
+/** Visual checks require explicit opt-in. */
 export function isAnalystVerifierEnabled(): boolean {
   return process.env.AI_ANALYST_VERIFIER_ENABLED === 'true';
 }
 
 export function isAnalystBrowserCaptureEnabled(): boolean {
-  return (
-    isAnalystRenderQueueEnabled() &&
-    isAnalystVerifierEnabled() &&
-    process.env.AI_ANALYST_RENDER_BACKEND === 'browser'
-  );
+  return isAnalystRenderQueueEnabled() && isAnalystVerifierEnabled();
 }
 
 /** Explicit opt-in while the legacy in-turn verifier remains available for rollback. */

@@ -127,89 +127,16 @@ test('child env is an explicit allowlist with no live provider keys', () => {
   assert.equal(env.AI_OFFLINE_FIXTURE, 'analyst-synthetic-v1');
 });
 
-test('requesting a verifier without a staged runtime does not select a fallback', () => {
-  const env = fixtureEnv({ dir: '/fixture', verifier: true });
-  assert.equal(env.AI_ANALYST_VERIFIER_ENABLED, undefined);
-  assert.equal(env.AI_ANALYST_VERIFIER_LAUNCHER, undefined);
-});
-
-test('Bubblewrap fixture forwards only its explicit runtime, never a Docker image', () => {
-  const env = fixtureEnv({
-    dir: '/fixture',
-    port: '3327',
-    nonce: 'ab'.repeat(32),
-    piRoot: '/pi',
-    verifier: true,
-    verifierImage: 'wrong-image',
-    verifierRuntime: '/operator/isolated-runtime',
-    built: true,
-    visualQueue: true,
-    inspect: true,
-  });
-  assert.equal(env.AI_ANALYST_RENDER_WORKER_ENABLED, undefined);
-  assert.equal(env.AI_ANALYST_INSPECTION_WORKER_ENABLED, undefined);
+test('visual fixture enables only browser capture, never server workers', () => {
+  const env = fixtureEnv({ dir: '/fixture', visualQueue: true });
+  assert.equal(env.AI_ANALYST_RENDER_QUEUE_ENABLED, 'true');
   assert.equal(env.AI_ANALYST_VERIFIER_ENABLED, 'true');
-  assert.equal(env.AI_ANALYST_VERIFIER_LAUNCHER, 'bubblewrap');
-  assert.equal(env.AI_ANALYST_VERIFIER_RUNTIME, '/operator/isolated-runtime');
-  assert.equal(env.AI_ANALYST_VERIFIER_IMAGE, undefined);
-});
-
-test('Bubblewrap restart enables both independent workers without live provider settings', () => {
-  const env = fixtureEnv({
-    dir: '/fixture',
-    verifier: true,
-    verifierRuntime: '/operator/isolated-runtime',
-    built: true,
-    visualQueue: true,
-    inspect: true,
-    renderWorker: true,
-  });
-  assert.equal(env.AI_ANALYST_RENDER_WORKER_ENABLED, 'true');
-  assert.equal(env.AI_ANALYST_INSPECTION_WORKER_ENABLED, 'true');
-  assert.equal(env.AI_OFFLINE_FIXTURE, 'analyst-synthetic-v1');
-  for (const key of ['AI_ENABLED', 'AI_PROVIDER_KEY', 'AI_IMAGE_PREFLIGHT_PATH'])
+  for (const key of [
+    'AI_ANALYST_RENDER_WORKER_ENABLED',
+    'AI_ANALYST_INSPECTION_WORKER_ENABLED',
+    'AI_ANALYST_VERIFIER_LAUNCHER',
+  ])
     assert.equal(env[key], undefined);
-});
-
-test('no cgroup or legacy image settings reach the native fixture', () => {
-  const env = fixtureEnv({
-    dir: '/fixture',
-    verifier: true,
-    verifierRuntime: '/stage',
-    verifierImage: 'wrong-image',
-    verifierCgroup: '/sys/fs/cgroup/owned',
-    built: true,
-    visualQueue: true,
-    inspect: true,
-    renderWorker: true,
-  });
-  assert.equal(env.AI_ANALYST_VERIFIER_LAUNCHER, 'bubblewrap');
-  assert.equal(env.AI_ANALYST_VERIFIER_RUNTIME, '/stage');
-  assert.equal(env.AI_ANALYST_VERIFIER_CGROUP, undefined);
-  assert.equal(env.AI_ANALYST_VERIFIER_IMAGE, undefined);
-  assert.equal(env.AI_ANALYST_INSPECTION_WORKER_ENABLED, 'true');
-  assert.equal(env.AI_PROVIDER_KEY, undefined);
-});
-
-test('native managed fixture starts both workers without Docker or cgroup settings', () => {
-  const env = fixtureEnv({
-    dir: '/fixture',
-    verifier: true,
-    verifierRuntime: '/stage',
-    verifierImage: 'wrong-image',
-    nativeManaged: true,
-    built: true,
-    visualQueue: true,
-    inspect: true,
-    renderWorker: true,
-  });
-  assert.equal(env.AI_ANALYST_VERIFIER_LAUNCHER, 'native-managed');
-  assert.equal(env.AI_ANALYST_VERIFIER_RUNTIME, '/stage');
-  assert.equal(env.AI_ANALYST_VERIFIER_CGROUP, undefined);
-  assert.equal(env.AI_ANALYST_VERIFIER_IMAGE, undefined);
-  assert.equal(env.AI_ANALYST_RENDER_WORKER_ENABLED, 'true');
-  assert.equal(env.AI_ANALYST_INSPECTION_WORKER_ENABLED, 'true');
-  assert.equal(env.AI_PROVIDER_KEY, undefined);
 });
 
 test('systemTemp ignores $TMPDIR (e.g. repo scratch) and refuses discovery ancestors', () => {

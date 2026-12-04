@@ -158,21 +158,6 @@ export async function lockVisualAdmission(tx: Prisma.TransactionClient) {
   await sweep(tx);
 }
 
-export function maintainInspectionQueue() {
-  // Purge expired evidence even when no inspector claim is eligible. This path does not
-  // touch detached slots; claim-time maintenance applies their separate phase rules.
-  return transaction(async tx => {
-    await tx.$executeRaw`
-      DELETE FROM analyst_render_job WHERE retain_until <= clock_timestamp()
-        AND status IN ('screenshot-ready', 'rendered', 'inspected', 'inspection-failed', 'stale', 'failed')`;
-    await tx.$executeRaw`
-      UPDATE analyst_render_job SET status = 'stale', receipt = NULL, pixels = NULL, artifact_until = NULL
-      WHERE status = 'screenshot-ready'
-        AND (artifact_until <= clock_timestamp() OR deadline_at <= clock_timestamp())`;
-    await sweepInspection(tx);
-  });
-}
-
 export function cancelDisconnectedRenderTask(scope: TaskScope) {
   return transaction(async tx => {
     // Same lock as enqueue: whichever transaction commits first determines whether work survives.

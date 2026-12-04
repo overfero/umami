@@ -18,18 +18,6 @@ import { getAllUserWebsitesIncludingTeamAccess } from '@/queries/prisma/website'
 import { getWebsiteDateRange } from '@/queries/sql/getWebsiteDateRange';
 import { getAiQueryScope, withAiRead } from '@/lib/ai/query';
 import { getUser } from '@/queries/prisma/user';
-import { isAnalystRenderQueueEnabled, isAnalystVerifierEnabled } from '@/lib/analyst/flags';
-import {
-  createVerifierPort,
-  createBuiltRenderer,
-  isolatedLauncher,
-  registerIsolatedLauncher,
-} from '@/lib/analyst-verifier/port.mjs';
-import {
-  createBubblewrapLauncher,
-  createNativeManagedLauncher,
-  isRestrictedLauncher,
-} from '@/lib/analyst-verifier/launcher.mjs';
 import { getUserTask } from './task';
 import type { AnalystDeps, VerifierPort } from './tools';
 import type { BoardParameters } from '@/lib/types';
@@ -266,30 +254,6 @@ export async function prepareVerifierWidgets(
   return freeze(structuredClone(widgets));
 }
 
-/** Both the flag AND a trusted registered restricted launcher are required; otherwise null. */
-export function verifierLauncher() {
-  if (!isAnalystVerifierEnabled()) return null;
-  // Trusted bootstrap only. Explicit native modes never reuse another backend's registration.
-  const mode = process.env.AI_ANALYST_VERIFIER_LAUNCHER;
-  if (mode !== 'bubblewrap' && mode !== 'native-managed') return null;
-  if (mode === 'native-managed' && process.env.AI_ANALYST_VERIFIER_CGROUP !== undefined)
-    return null;
-  const registered = isolatedLauncher();
-  if (registered) return isRestrictedLauncher(registered, mode) ? registered : null;
-  const runtime = process.env.AI_ANALYST_VERIFIER_RUNTIME;
-  try {
-    registerIsolatedLauncher(
-      mode === 'native-managed'
-        ? createNativeManagedLauncher({ runtime })
-        : createBubblewrapLauncher({ runtime }),
-    );
-  } catch {
-    // No host paths/secrets in request results. Operators run the documented preflight.
-    return null;
-  }
-  return isolatedLauncher();
-}
-
 export type RestrictedReceipt = Awaited<ReturnType<VerifierPort['render']>>['receipt'] & {
   boardId: string;
   analysisRevisions: Record<string, number>;
@@ -308,53 +272,7 @@ export type RestrictedReceipt = Awaited<ReturnType<VerifierPort['render']>>['rec
   }[];
 };
 
-type RestrictedPort = Omit<VerifierPort, 'render'> & {
-  render(
-    input: Parameters<VerifierPort['render']>[0],
-  ): Promise<{ artifactId: string; receipt: RestrictedReceipt }>;
-};
-
-export function restrictedVerifier(
-  authorize: (scope: VerifierScope) => Promise<boolean>,
-  background = false,
-  beforeCanvas?: () => Promise<void>,
-) {
-  const launcher = verifierLauncher();
-  // Platform cleanup requires durable per-user admission; never use this launcher inline.
-  if (!launcher || (!background && isRestrictedLauncher(launcher, 'native-managed'))) return null;
-  return createVerifierPort({
-    enabled: true,
-    launcher,
-    authorize,
-    prepare: (scope, expected, signal) =>
-      prepareVerifierWidgets(scope, expected, signal, authorize, background),
-    // Only trusted bootstrap selects the local built app; never a model/request URL.
-    ...(process.env.NODE_ENV === 'production'
-      ? {
-          renderer: async request => {
-            if (request.path === '/canvas') await beforeCanvas?.();
-            const renderer = await createBuiltRenderer({
-              root: process.cwd(),
-              port: Number(process.env.PORT ?? 3000),
-            });
-            return renderer(request);
-          },
-        }
-      : {}),
-  }) as RestrictedPort | null;
-}
-
-let port: VerifierPort | null | undefined;
-function verifier() {
-  if (!isAnalystVerifierEnabled()) return null;
-  port ??= restrictedVerifier(verifierAuthority);
-  return port;
-}
-
-/**
- * Production dependencies. The verifier is null unless the verifier flag is on AND trusted
- * bootstrap registered an isolated launcher; there is no automatic host-browser fallback.
- */
+/** Production does not provide a server-side browser. */
 export function analystDeps(): AnalystDeps {
   return {
     async listWebsites(auth) {
@@ -399,6 +317,6 @@ export function analystDeps(): AnalystDeps {
     hashBundle,
     commitBundle,
     issueConfirmation: issueBundleConfirmation,
-    verifier: isAnalystRenderQueueEnabled() ? null : verifier(),
+    verifier: null,
   };
 }

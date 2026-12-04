@@ -1,13 +1,10 @@
 // @vitest-environment node
 import { fork } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { EventEmitter, once } from 'node:events';
-import { createInterface } from 'node:readline';
-import { PassThrough } from 'node:stream';
+import { once } from 'node:events';
 import { crc32, deflateSync } from 'node:zlib';
 import { afterAll, afterEach, beforeAll, expect, test } from 'vitest';
 import { fixtureSchema } from '@/lib/ai/fixture-database.mjs';
-import type { VisionProvider } from './inspection-provider';
 
 const enabled = process.env.ANALYST_QUEUE_DB_TEST === '1';
 let prisma: typeof import('@/lib/prisma').default;
@@ -233,7 +230,7 @@ function worker(platformManaged = false) {
 test.skipIf(!enabled)(
   'admits independent principals across replicas but keeps the same user waiting through handoff',
   async () => {
-    const first = await submit();
+    const first = await submit(userId, true);
     const same = await submit();
     const second = await submit(other);
     const waiting = await submit(third);
@@ -248,15 +245,15 @@ test.skipIf(!enabled)(
       expect(await blocked.claim()).toBeNull();
       expect(await queue.finishRender(rendered, syntheticEvidence(rendered))).toBe(1);
       expect(await blocked.claim()).toBeNull();
-      const inspection = await import('./inspection-store');
-      const inspect = await inspection.claimInspection();
-      expect(inspect?.id).toBe(first.id);
+      const delivery = await service.deliverAssistantRender(
+        userId,
+        first.chatId,
+        first.id,
+        first.signal,
+      );
+      expect(delivery?.images).toHaveLength(2);
       expect(await blocked.claim()).toBeNull();
-      const { runQueuedInspection } = await import('./inspection-worker');
-      await runQueuedInspection(inspect!, first.signal, async () => ({
-        allowed: async () => true,
-        inspect: syntheticReply,
-      }));
+      await delivery?.release(true);
       const next = await blocked.claim();
       expect(next?.id).toBe(same.id);
       expect(await queue.finishRender(next!, { status: 'failed' })).toBe(1);
@@ -346,131 +343,6 @@ test.skipIf(!enabled)(
   20_000,
 );
 
-function deferred() {
-  let resolve!: () => void;
-  const promise = new Promise<void>(done => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
-
-test.skipIf(!enabled)(
-  'holds capacity through restricted cleanup and fences the user after an unconfirmed cleanup',
-  async () => {
-    const first = await submit();
-    const cleaning = deferred();
-    const releaseCleanup = deferred();
-    const shutdown = new AbortController();
-    const { createDockerLauncher, isFencedLauncher } = await import(
-      '@/lib/analyst-verifier/launcher.mjs'
-    );
-    const { createVerifierPort } = await import('@/lib/analyst-verifier/port.mjs');
-    const { prepareVerifierWidgets } = await import('../deps');
-    type CreateVerifier = typeof import('../deps').restrictedVerifier;
-    let confirmCleanup = true;
-    // Only the Docker CLI is replaced. Use real saved query preparation, the restricted dispatcher's
-    // cleanup contract, and real PostgreSQL admission. Keep the daemon's absence check pending.
-    const fakeDocker = (_cmd: string, [command]: string[]) => {
-      const proc = Object.assign(new EventEmitter(), {
-        stdin: new PassThrough(),
-        stdout: new PassThrough(),
-      });
-      const close = (code: number | null) => {
-        proc.emit('exit', code);
-        proc.emit('close', code);
-      };
-      if (command === 'run') {
-        const input = createInterface({ input: proc.stdin });
-        input.once('line', () => proc.stdout.write('{"type":"failure","code":"browser_errors"}\n'));
-        proc.once('close', () => input.close());
-      } else if (command === 'ps') {
-        cleaning.resolve();
-        void releaseCleanup.promise.then(() => close(confirmCleanup ? 0 : 1));
-      } else {
-        setImmediate(() => close(0));
-      }
-      return Object.assign(proc, { kill: () => close(null) });
-    };
-    const launcher = createDockerLauncher({ spawn: fakeDocker as any });
-    const createVerifier: CreateVerifier = (authorize, background) =>
-      createVerifierPort({
-        enabled: true,
-        launcher,
-        authorize,
-        prepare: (scope, expected, signal) =>
-          prepareVerifierWidgets(scope, expected, signal, authorize, background),
-      }) as ReturnType<CreateVerifier>;
-    const replica = worker();
-    let run: ReturnType<typeof import('./worker').runQueuedRender> | undefined;
-    try {
-      const job = await queue.claimRender();
-      expect(job?.id).toBe(first.id);
-      const waiting = await submit();
-      // The active principal cannot use a second slot.
-      // Warm the competing worker's connection before the launcher's cleanup deadline starts.
-      expect(await replica.claim()).toBeNull();
-      const { runQueuedRender } = await import('./worker');
-      run = runQueuedRender(job!, shutdown.signal, createVerifier);
-      await Promise.race([
-        cleaning.promise,
-        run.then(() => {
-          throw new Error('Render ended before restricted cleanup');
-        }),
-      ]);
-      expect(await replica.claim()).toBeNull();
-      const { claimInspection } = await import('./inspection-store');
-      expect(await claimInspection()).toBeNull();
-      await prisma.client.aiChat.delete({ where: { id: first.chatId } });
-      await queue.maintainInspectionQueue();
-      expect(await replica.claim()).toBeNull();
-      releaseCleanup.resolve();
-      await run;
-      const next = await replica.claim();
-      expect(next?.id).toBe(waiting.id);
-
-      // On the next attempt the daemon cannot prove absence. Ending the worker iteration or
-      // expiring its lease is not permission to free this user's slot.
-      confirmCleanup = false;
-      run = runQueuedRender(next!, shutdown.signal, createVerifier);
-      await expect(run).rejects.toThrow('worker_cleanup_failed');
-      expect(isFencedLauncher(launcher)).toBe(true);
-      expect(() => launcher.launch()).toThrow('worker_cleanup_failed');
-      const sameUser = await submit();
-      const secondUser = await submit(other);
-      const thirdUser = await submit(third);
-      const active = await replica.claim();
-      expect(active?.id).toBe(secondUser.id);
-      const thirdLease = await queue.claimRender();
-      expect(thirdLease?.id).toBe(thirdUser.id);
-      expect(await queue.claimRender()).toBeNull();
-      await expireAttempt(next!.id);
-      expect(await queue.claimRender()).toBeNull();
-      const { Prisma } = await import('@/generated/prisma/client');
-      // Simulate independent operator teardown of this exact attempt.
-      expect(
-        await prisma.client.$executeRaw(Prisma.sql`DELETE FROM analyst_render_slot
-        WHERE job_id = ${next!.id}::uuid AND user_id = ${next!.userId}::uuid
-          AND lease_token = ${next!.token}::uuid AND phase = 'render'
-          AND cleanup_required AND lease_until <= clock_timestamp()`),
-      ).toBe(1);
-      // Cleanup failure is terminal for the original job; recovery only releases its fence.
-      for (const expected of [sameUser]) {
-        const claimed = await queue.claimRender();
-        expect(claimed?.id).toBe(expected.id);
-        expect(await queue.finishRender(claimed!, { status: 'failed' })).toBe(1);
-      }
-      expect(await queue.finishRender(active!, { status: 'failed' })).toBe(1);
-      expect(await queue.finishRender(thirdLease!, { status: 'failed' })).toBe(1);
-    } finally {
-      releaseCleanup.resolve();
-      shutdown.abort();
-      await run?.catch(() => undefined);
-      await replica.stop();
-    }
-  },
-  30_000,
-);
-
 function syntheticEvidence(job: Lease) {
   const chunk = (name: string, data: Buffer) => {
     const size = Buffer.alloc(4);
@@ -557,9 +429,8 @@ test.skipIf(!enabled)(
     try {
       const claimed = await queue.claimRender();
       expect(claimed?.id).toBe(id);
-      const { runQueuedRender } = await import('./worker');
-      // No Docker configuration: current authority must fail before bootstrap or query preparation.
-      await runQueuedRender(claimed!, signal);
+      expect(await authority.currentRenderTarget(claimed!, signal)).toBe(false);
+      await queue.finishRender(claimed!, { status: 'stale' });
       expect(await service.chatVisualJobs(userId, chatId, signal)).toEqual([
         { id, status: 'stale' },
       ]);
@@ -579,8 +450,6 @@ test.skipIf(!enabled)(
     const job = await queue.claimRender();
     expect(job?.id).toBe(id);
     await queue.finishRender(job!, syntheticEvidence(job!));
-    const { claimInspection } = await import('./inspection-store');
-    expect(await claimInspection()).toBeNull();
     expect(await service.deliverAssistantRender(other, chatId, id, signal)).toBeNull();
     const delivery = await service.deliverAssistantRender(userId, chatId, id, signal);
     expect(delivery?.images).toHaveLength(2);
@@ -658,32 +527,6 @@ test.skipIf(!enabled).each(['rendering', 'screenshot-ready', 'delivery-pending']
         JOIN analyst_render_slot s ON s.job_id = j.id WHERE j.id = ${id}::uuid`,
     );
     expect(job).toEqual({ status: phase, cleanup_required: phase === 'rendering' });
-  },
-);
-
-test.skipIf(!enabled)(
-  'expired final legacy inspection does not shield disconnect before sweep',
-  async () => {
-    const { id } = await submit();
-    const render = (await queue.claimRender())!;
-    expect(render.id).toBe(id);
-    await queue.finishRender(render, syntheticEvidence(render));
-    const { Prisma } = await import('@/generated/prisma/client');
-    await prisma.client.$executeRaw(Prisma.sql`UPDATE analyst_render_job
-    SET inspection_attempts = 2 WHERE id = ${id}::uuid`);
-    const { claimInspection } = await import('./inspection-store');
-    expect(await claimInspection()).toMatchObject({ id, settlementOnly: true });
-    expect(await queue.cancelDisconnectedRenderTask(render)).toBe(0);
-    await prisma.client.$executeRaw(Prisma.sql`UPDATE analyst_render_job
-    SET inspection_until = clock_timestamp() - interval '1 second' WHERE id = ${id}::uuid`);
-    expect(await queue.cancelDisconnectedRenderTask(render)).toBe(1);
-    const [row] = await prisma.client.$queryRaw<
-      { status: string; phase: string; fresh: boolean }[]
-    >(
-      Prisma.sql`SELECT j.status, s.phase, j.artifact_until > clock_timestamp() AS fresh
-      FROM analyst_render_job j JOIN analyst_render_slot s ON s.job_id = j.id WHERE j.id = ${id}::uuid`,
-    );
-    expect(row).toEqual({ status: 'screenshot-ready', phase: 'inspect', fresh: true });
   },
 );
 
@@ -768,185 +611,4 @@ test.skipIf(!enabled)(
     expect(await service.readScreenshotReady(userId, chatId, id, signal)).toBeNull();
     expect(await service.chatVisualJobs(userId, chatId, signal)).toEqual([{ id, status: 'stale' }]);
   },
-);
-
-async function screenshotReady(principal = userId) {
-  const submitted = await submit(principal);
-  const render = await queue.claimRender();
-  expect(render?.id).toBe(submitted.id);
-  expect(await queue.finishRender(render!, syntheticEvidence(render!))).toBe(1);
-  // Observe the intermediate state before giving the independently scheduled inspector a claim.
-  expect(await service.chatVisualJobs(principal, submitted.chatId, submitted.signal)).toEqual([
-    { id: submitted.id, status: 'screenshot-ready' },
-  ]);
-  expect(await messages(submitted.chatId, submitted.id, principal)).toHaveLength(0);
-  return submitted;
-}
-
-const syntheticReply: VisionProvider['inspect'] = async panels => ({
-  observations: panels.flatMap(({ view }) =>
-    view.widgets.map(widget => ({
-      widgetId: widget.id,
-      hash: view.hash,
-      issue: 'none',
-      note: 'synthetic output',
-    })),
-  ),
-});
-
-async function messages(chatId: string, jobId: string, principal = userId) {
-  const { store } = await import('../../store');
-  const chat = await store.get(principal, chatId);
-  return chat?.messages.filter(message => message.id === jobId);
-}
-
-test.skipIf(!enabled)(
-  'inspection permits independent users, and expiry after dispatch cannot resend or duplicate the originating chat result',
-  async () => {
-    const { id, chatId, signal } = await screenshotReady();
-    const inspection = await import('./inspection-store');
-    const { runQueuedInspection } = await import('./inspection-worker');
-    const claims = (
-      await Promise.all([inspection.claimInspection(), inspection.claimInspection()])
-    ).filter(Boolean);
-    expect(claims).toHaveLength(1);
-    const first = claims[0]!;
-    expect(first.id).toBe(id);
-    const same = await submit();
-    expect(await queue.claimRender()).toBeNull();
-    const another = await screenshotReady(other);
-    expect(await service.chatVisualJobs(userId, chatId, signal)).toEqual([
-      { id, status: 'inspecting' },
-    ]);
-    const independent = await inspection.claimInspection();
-    expect(independent?.id).toBe(another.id);
-    await runQueuedInspection(independent!, signal, async () => ({
-      allowed: async () => true,
-      inspect: syntheticReply,
-    }));
-    expect(await inspection.claimInspection()).toBeNull();
-    let disclosures = 0;
-    const provider = async (): Promise<VisionProvider> => ({
-      allowed: async () => true,
-      async inspect(panels, abort) {
-        disclosures++;
-        const { Prisma } = await import('@/generated/prisma/client');
-        // Simulate losing the lease after the provider has received input, then returning late.
-        await prisma.client.$transaction([
-          prisma.client.$executeRaw(
-            Prisma.sql`UPDATE analyst_render_job SET inspection_until = clock_timestamp() - interval '1 second' WHERE id = ${id}::uuid`,
-          ),
-          prisma.client.$executeRaw(
-            Prisma.sql`UPDATE analyst_render_slot SET lease_until = clock_timestamp() - interval '1 second' WHERE job_id = ${id}::uuid`,
-          ),
-        ]);
-        return syntheticReply(panels, abort);
-      },
-    });
-    await runQueuedInspection(first, signal, provider);
-    expect(await messages(chatId, id)).toHaveLength(0);
-    const recovered = await inspection.claimInspection();
-    expect(recovered?.id).toBe(id);
-    await runQueuedInspection(recovered!, signal, provider);
-    await runQueuedInspection(first, signal, provider);
-    expect(disclosures).toBe(1);
-    expect(await messages(chatId, id)).toHaveLength(1);
-    expect(await service.chatVisualJobs(userId, chatId, signal)).toEqual([
-      { id, status: 'inspection-failed' },
-    ]);
-    expect(await messages(another.chatId, id, other)).toHaveLength(0);
-    expect((await queue.claimRender())?.id).toBe(same.id);
-    expect(await messages(another.chatId, another.id, other)).toHaveLength(1);
-    expect(await service.chatVisualJobs(other, another.chatId, signal)).toEqual([
-      { id: another.id, status: 'inspected' },
-    ]);
-  },
-  20_000,
-);
-
-test.skipIf(!enabled)(
-  'deleting a chat during dispatch holds that user until the call returns without publishing',
-  async () => {
-    const first = await screenshotReady();
-    const same = await submit();
-    const otherJob = await screenshotReady(other);
-    const inspection = await import('./inspection-store');
-    const { runQueuedInspection } = await import('./inspection-worker');
-    const firstLease = await inspection.claimInspection();
-    expect(firstLease?.id).toBe(first.id);
-    const replica = worker();
-    let disclosures = 0;
-    let reachedProviderReturn = false;
-    try {
-      await runQueuedInspection(firstLease!, first.signal, async () => ({
-        allowed: async () => true,
-        async inspect(panels, abort) {
-          disclosures++;
-          await prisma.client.aiChat.delete({ where: { id: first.chatId } });
-          expect(await replica.claim()).toBeNull();
-          const parallel = await inspection.claimInspection();
-          expect(parallel?.id).toBe(otherJob.id);
-          await runQueuedInspection(parallel!, abort, async () => ({
-            allowed: async () => true,
-            inspect: syntheticReply,
-          }));
-          expect(await replica.claim()).toBeNull();
-          reachedProviderReturn = true;
-          return syntheticReply(panels, abort);
-        },
-      }));
-      expect(disclosures).toBe(1);
-      // The transport wraps failures, including assertion exceptions inside the fake provider.
-      expect(reachedProviderReturn).toBe(true);
-      expect(await messages(first.chatId, first.id)).toBeUndefined();
-      expect(await messages(otherJob.chatId, first.id, other)).toHaveLength(0);
-      expect(await messages(otherJob.chatId, otherJob.id, other)).toHaveLength(1);
-      expect((await replica.claim())?.id).toBe(same.id);
-    } finally {
-      await replica.stop();
-    }
-  },
-  20_000,
-);
-
-test
-  .skipIf(!enabled)
-  .each(['before disclosure', 'while provider is running', 'analysis revision changes'])(
-  'a stale target (%s) cannot yield an inspection result',
-  async when => {
-    const { id, chatId, signal } = await screenshotReady();
-    const { claimInspection } = await import('./inspection-store');
-    const { runQueuedInspection } = await import('./inspection-worker');
-    const job = await claimInspection();
-    expect(job?.id).toBe(id);
-    const revoke = () =>
-      prisma.client.website.update({ where: { id: site }, data: { userId: other } });
-    let disclosures = 0;
-    try {
-      await runQueuedInspection(job!, signal, async () => ({
-        async allowed() {
-          if (when === 'before disclosure') await revoke();
-          return true;
-        },
-        async inspect(panels, abort) {
-          disclosures++;
-          if (when === 'analysis revision changes') {
-            await prisma.client.savedAnalysis.update({
-              where: { id: analysisId },
-              data: { revision: { increment: 1 } },
-            });
-          } else await revoke();
-          return syntheticReply(panels, abort);
-        },
-      }));
-      expect(await messages(chatId, id)).toHaveLength(0);
-      expect(disclosures).toBe(when === 'before disclosure' ? 0 : 1);
-      expect(await service.chatVisualJobs(userId, chatId, signal)).toEqual([
-        { id, status: 'stale' },
-      ]);
-    } finally {
-      await prisma.client.website.update({ where: { id: site }, data: { userId } });
-    }
-  },
-  20_000,
 );

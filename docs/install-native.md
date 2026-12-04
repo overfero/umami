@@ -1,35 +1,10 @@
-# Install Umami and the visual verifier without Docker
+# Install Umami without Docker
 
-Run Umami as a long-lived Node service with native or managed PostgreSQL. Use `native-managed` for a single managed sandbox, such as a Cloudera CML application runtime that passes the worker proof below. It runs the pinned Chromium Headless Shell without Docker, Landlock, seccomp rules from Umami, systemd, or nested namespaces. **There is no extra OS file or network isolation between the worker and Umami.** The worker runs as the same non-root account with a clean environment, private stdio, render deadlines and process cleanup. A clean environment and Playwright request filtering do not stop that account from reading accessible files or opening sockets. Use only a dedicated, trusted sandbox with platform-level resource and egress controls; do not allow arbitrary pages or unrelated workloads under the same account. Bubblewrap remains an explicit native option for hosts that support it. Unsupported settings or startup failures never trigger a fallback.
+Run Umami as a long-lived Node service with native or managed PostgreSQL. Board screenshots are rendered in the requesting browser, not in the CML application runtime. No server browser, guard binary, or Docker is required.
 
 ## 1. Check the environment
 
-Use a dedicated non-root service account on glibc-based Linux x86-64. Make Node 24.14.1, npm and pnpm 12.3.4 available on its `PATH`. Install DejaVu fonts and the Chromium libraries for your distribution. The `native-managed` path does not need a C compiler or Linux headers. Use a supported PostgreSQL server (PostgreSQL 16 was used for native integration tests). You need a private writable temporary directory and platform controls to stop the entire sandbox if Chromium cleanup cannot be confirmed. Do not run Chromium or the app as root.
-
-`native-managed` launches the staged Node worker directly. No guard is compiled or run. Chromium runs without an additional Umami filesystem, network, or namespace sandbox; the enclosing platform's policies still apply. The worker closes Chromium through Playwright. A killed worker or missing clean exit is **not** proof of teardown: the render is marked failed and the user's cleanup fence remains until confirmed recovery. The app does not stop the pod automatically.
-
-Run setup and its synthetic render proof **as the actual Umami account** in the exact Cloudera CML runtime; a pass elsewhere does not qualify it. Restage after switching from an older guard-based build. No legacy backend is selected as a fallback.
-
-For the exact browser dependency list, run `npm ci --prefix deploy/analyst-verifier --ignore-scripts --no-audit --no-fund` and `node deploy/analyst-verifier/node_modules/playwright-core/cli.js install-deps --dry-run chromium`. Have the platform operator provision any missing libraries. Then stage and run the synthetic process cleanup and screenshot proof:
-
-```sh
-install -d -m 700 "$HOME/umami-runtime"
-work=$(mktemp -d "$HOME/umami-runtime/release.XXXXXXXX")
-sh scripts/ai/verifier/setup-native.sh "$work"
-```
-
-### Offline staging for managed CML pods
-
-On a trusted provisioning host, prepare the exact locked `playwright-core` for `deploy/analyst-verifier/node_modules`, the matching Playwright Headless Shell cache (including `INSTALLATION_COMPLETE`), and a reviewed set of compatible ELF dependencies and fonts. Transfer them through an approved artifact channel and verify their published digests before use. The library directory must include `libfontconfig.so.1`, `libnssckbi.so`, `libsoftokn3.so`, and `libfreeblpriv3.so`; the font directory must contain regular `DejaVuSans.ttf`, `DejaVuSans-Bold.ttf`, `DejaVuSansMono.ttf`, and `DejaVuSerif.ttf` files. Use canonical absolute paths. Only point the stager at trusted inputs because `ldd` is used to resolve dependencies. This does not make a newer browser compatible with an older glibc: use a supported CML ML Runtime and do not swap in an arbitrary older browser.
-
-```sh
-sh scripts/ai/verifier/setup-native.sh "$work" --offline \
-  /absolute/browser-cache /absolute/library-dir /absolute/font-dir
-```
-
-This command runs no package installs or browser downloads. It still needs Node and `/usr/bin/ldd` in the pod. If those are absent, provision them in an approved ML Runtime. It does not make the separate application dependency install offline; transfer those dependencies through the approved mirror/cache as well. Test a saved synthetic board with known chart labels from CML, not just `/api/heartbeat`: drain the Assistant stream, confirm the queue job exists, check real desktop/narrow capture contents privately, and verify one inspection outcome in the originating chat.
-
-Keep `umami-run` for application files only. Do not put bisect artifacts or any guard binaries there. The setup script rejects a work directory inside `umami-run`; keep the qualified runtime under a separate private directory, such as `$HOME/umami-runtime`. Native setup creates no guard binary. The verifier runtime contains no provider credentials. Use a new directory for each release and retain the old stage until its workers have drained.
+Use a dedicated non-root service account. Make Node 24.14.1, npm and pnpm 12.3.4 available on its `PATH`, using approved package sources or caches. Use an approved PostgreSQL instance. For CML, test from the actual application ingress in a user browser, with the capture frame and its private upload on the same origin as chat.
 
 ## 2. Provision PostgreSQL and verify the application login
 
@@ -92,14 +67,11 @@ Configure the server environment:
 AI_ENABLED=true
 AI_ANALYST_ENABLED=true
 AI_ANALYST_RENDER_QUEUE_ENABLED=true
-AI_ANALYST_RENDER_WORKER_ENABLED=true
 AI_ANALYST_VERIFIER_ENABLED=true
-AI_ANALYST_VERIFIER_LAUNCHER=native-managed
-AI_ANALYST_VERIFIER_RUNTIME=/absolute/path/printed/by/setup-native/runtime
 PORT=3000
 ```
 
-Leave `AI_ANALYST_VERIFIER_CGROUP` unset for this mode. Configure the trusted HTTPS vision gateway (`AI_PROVIDER`, `AI_MODEL`, `AI_BASE_URL`, `AI_EGRESS_ORIGINS`, `AI_PROVIDER_KEY`, and optional reasoning level) via the [AI runtime guide](ai-runtime.md). Screenshot delivery to the Assistant needs the operator-approved `AI_IMAGE_PREFLIGHT_PATH` and `AI_IMAGE_PREFLIGHT_SHA256` for the exact build and gateway. Follow [Vision preflight for this build](ai-analyst-vision-preflight.md) before enabling image delivery. New chat jobs use the Assistant's model, not a separate inspection worker. Apply migrations `34_add_assistant_render_delivery` and `35_add_native_render_cutoff` before startup; follow the [queue migration checklist](ai-analyst-visual-queue.md#render-queue). A local worker proof, expired receipt, or controlled-provider fixture does not grant live image access.
+No launcher, runtime path, or worker flags are needed. Configure the trusted HTTPS vision gateway (`AI_PROVIDER`, `AI_MODEL`, `AI_BASE_URL`, `AI_EGRESS_ORIGINS`, `AI_PROVIDER_KEY`, and optional reasoning level) via the [AI runtime guide](ai-runtime.md). Screenshot delivery to the Assistant needs the operator-approved `AI_IMAGE_PREFLIGHT_PATH` and `AI_IMAGE_PREFLIGHT_SHA256` for the exact build and gateway. Follow [Vision preflight for this build](ai-analyst-vision-preflight.md) before enabling image delivery. New chat jobs use the Assistant's model, not a separate inspection worker. Apply queue migrations through `36_add_browser_capture` before startup; follow the [queue migration checklist](ai-analyst-visual-queue.md#render-queue). A local worker proof, expired receipt, or controlled-provider fixture does not grant live image access.
 
 ## 4. Start privately and verify before opening access
 
@@ -107,9 +79,9 @@ Leave `AI_ANALYST_VERIFIER_CGROUP` unset for this mode. Configure the trusted HT
 pnpm exec next start --hostname 127.0.0.1 --port "$PORT"
 ```
 
-Have your service supervisor run that command as the dedicated user from the built checkout. Keep `PORT` identical to the listener so the renderer's private canvas transport works. Put HTTPS and a streaming-capable reverse proxy in front of it, or use the platform's approved ingress. First rotate the default admin password on a new database while access is still private.
+Have your service supervisor run that command as the dedicated user from the built checkout. Put HTTPS and a streaming-capable reverse proxy in front of it, or use the platform's approved ingress. Allow same-origin capture and private uploads up to about 8 MiB. First rotate the default admin password on a new database while access is still private.
 
-Check `curl --fail --silent --show-error "http://127.0.0.1:$PORT/api/heartbeat"` on the host. Log in, create a board on synthetic data, and request visual verification in Assistant. Confirm queued/rendering progress, then ask the Assistant to describe a visible property of the saved synthetic board using the screenshot returned in the same turn. Confirm its response is visible after reopening, that screenshots are not replayed, and that stale revisions are not accepted. A `rendered` status is not a visual verdict. One user can have only one active visual check, including inspection; different users can progress concurrently, subject to worker capacity. Only expose the service after these checks pass on the target runtime. For reproducible synthetic validation with native PostgreSQL and no live provider, follow the [disposable PostgreSQL runbook](ai-analyst-docker-free.md#3-docker-free-built-app-fixture-supervisor-run). Replace `ANALYST_FIXTURE_BUBBLEWRAP_RUNTIME` with `ANALYST_FIXTURE_NATIVE_RUNTIME="$work/runtime"` in that command. Omit `ANALYST_FIXTURE_SCHEMA_ONLY` and set `ANALYST_FIXTURE_OVERLAP_PORT=3342` to exercise the real migrations and two-worker admission.
+Check `curl --fail --silent --show-error "http://127.0.0.1:$PORT/api/heartbeat"` on the host. Log in, create a board on synthetic data, and request visual verification in Assistant. Confirm queued/rendering progress, then ask the Assistant to describe a visible property of the saved synthetic board using the screenshot returned in the same turn. Confirm its response is visible after reopening, that screenshots are not replayed, and that stale revisions are not accepted. A `rendered` status is not a visual verdict. One user can have only one active visual check, including inspection; different users can progress concurrently, subject to worker capacity. Only expose the service after these checks pass on the target runtime. The browser capture tests exercise desktop and narrow render layout and canvas pixels with synthetic inputs; they do not qualify the model or ingress.
 
 ## 5. Optional: connect Kedai Demo and publish a temporary share
 

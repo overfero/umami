@@ -227,13 +227,8 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
   // Trusted server decision; the request cannot opt in, select a task or a principal.
   const analyst = isAnalystEnabled();
   const renderQueue = isAnalystRenderQueueEnabled();
-  // Retain the old background contract only in the explicitly attested regression fixture.
-  const backgroundFixture =
-    renderQueue &&
-    process.env.AI_OFFLINE_FIXTURE !== undefined &&
-    process.env.ANALYST_FIXTURE_BACKGROUND_INSPECTION === '1';
   const imageCapability = analyst ? await resolveTurnImageCapability() : undefined;
-  const assistantRenderDelivery = renderQueue && !backgroundFixture;
+  const assistantRenderDelivery = renderQueue;
   const lifecycle = analyst ? await analystModules() : null;
   let scope: TaskScope | undefined;
   // Host-derived task status/phase; only emitted when the analyst flag bound a persisted task.

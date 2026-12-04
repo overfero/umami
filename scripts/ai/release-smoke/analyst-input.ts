@@ -95,9 +95,9 @@ export function loadApprovedInput(
   )
     throw new Error('source');
   for (const [key, file] of Object.entries({
-    workerSha256: 'src/lib/analyst-verifier/worker.mjs',
+    workerSha256: 'src/lib/ai/assistant/analyst/render-queue/browser-capture.ts',
     imagesSha256: 'src/lib/analyst-verifier/images.mjs',
-    entrypointSha256: 'scripts/ai/verifier/container-worker.mjs',
+    entrypointSha256: 'src/app/(main)/assistant/browser-board-capture.ts',
   }))
     if (readiness.verifier[key] !== source.sourceFiles[file]) throw new Error('verifier-source');
   const verifier = load(env, 'RELEASE_ANALYST_VERIFIER_EVIDENCE_FILE');

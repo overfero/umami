@@ -336,7 +336,9 @@ test('approval and evidence negative controls emit no request, even when rebound
     [
       'source-incomplete',
       i => {
-        delete i.manifest.sourceFiles['src/lib/analyst-verifier/worker.mjs'];
+        delete i.manifest.sourceFiles[
+          'src/lib/ai/assistant/analyst/render-queue/browser-capture.ts'
+        ];
         i.save();
       },
     ],
@@ -367,7 +369,8 @@ test('approval and evidence negative controls emit no request, even when rebound
     [
       'source-file-mismatch',
       i => {
-        i.manifest.sourceFiles['src/lib/analyst-verifier/worker.mjs'] = '0'.repeat(64);
+        i.manifest.sourceFiles['src/lib/ai/assistant/analyst/render-queue/browser-capture.ts'] =
+          '0'.repeat(64);
         i.save();
       },
     ],

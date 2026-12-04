@@ -777,9 +777,8 @@ async function queueRender(
   args: { boardId: string; rerender?: boolean },
   task: Task,
 ) {
-  const { verifierLauncher } = await import('./deps');
   const browserCapture = isAnalystBrowserCaptureEnabled() && input.assistantRenderDelivery === true;
-  if (!browserCapture && !verifierLauncher())
+  if (!browserCapture)
     return fail('verifier_unavailable', 'Visual verification is unavailable; data checks only', {
       visualStatus: 'visual_pending',
     });

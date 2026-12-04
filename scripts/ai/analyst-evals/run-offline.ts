@@ -2,8 +2,6 @@
 import { authorityEvidence, authorityPgRequirements } from './authority-evidence';
 import assert from 'node:assert/strict';
 import { lifecycleAssertions, qualifiedVitestEvidence } from './lifecycle-evidence';
-import { browserReceiptEvidence } from './browser-receipt';
-import { runBrowserProof } from './browser-proof';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -23,6 +21,10 @@ export async function runOffline(
   reuseApiPath?: string,
   browserReceiptPath?: string,
 ) {
+  if (browserReceiptPath)
+    throw new Error(
+      'Server-renderer receipts are retired; use the browser capture acceptance test.',
+    );
   const evidence: Evidence[] = [];
   const commands: {
     command: string;
@@ -227,7 +229,6 @@ export async function runOffline(
       'vitest',
       'run',
       'src/lib/analyst-verifier/authority.test.ts',
-      'src/lib/analyst-verifier/port.test.ts',
       '--reporter=json',
       `--outputFile=${authorityJsonPath}`,
     ]);
@@ -240,20 +241,13 @@ export async function runOffline(
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
-  const browserReport = browserReceiptPath
-    ? JSON.parse(readFileSync(browserReceiptPath, 'utf8'))
-    : await runBrowserProof(`${outputPath ?? path.join(os.tmpdir(), 'analyst-eval')}.browser.json`);
-  evidence.push(browserReceiptEvidence(browserReport, hash));
   checkpoint();
   const summary = summarizeCoverage(evidence);
   const sourceFiles = [
     ...new Set([
       ...lifecycleAssertions.map(a => a.file),
-      ...Object.keys(browserReport.sourceHashes),
       'scripts/ai/analyst-evals/lifecycle-evidence.ts',
       'scripts/ai/analyst-evals/lifecycle-evidence.test.ts',
-      'scripts/ai/analyst-evals/browser-receipt.ts',
-      'scripts/ai/analyst-evals/browser-proof.ts',
       'scripts/ai/analyst-evals/fixture-ownership.test.ts',
       'wiki/specs/analyst-dashboard-lifecycle.md',
       'src/lib/prisma.ts',
@@ -268,8 +262,6 @@ export async function runOffline(
       'scripts/ai/analyst-evals/clarification.test.ts',
       'scripts/ai/analyst-evals/generic-authority.test.ts',
       'src/lib/analyst-verifier/authority.test.ts',
-      'src/lib/analyst-verifier/port.test.ts',
-      'src/lib/analyst-verifier/port.mjs',
       'src/lib/analyst-verifier/images.mjs',
       'src/lib/analyst-verifier/capability.mjs',
       'src/lib/ai/assistant/analyst/tools.ts',
@@ -315,7 +307,6 @@ export async function runOffline(
     vitestReport,
     authorityVitestReport,
     lifecycleProductReport,
-    browserReport,
     ...summary,
     limitations: [
       `Pending scenario groups: ${summary.pending.join(',')}; strict E1 cannot pass while any remain.`,

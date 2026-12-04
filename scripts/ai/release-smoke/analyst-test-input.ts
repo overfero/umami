@@ -22,9 +22,10 @@ export function testInput(baseUrl: string) {
   const verifierFacts = {
     outcome: 'passed',
     mode: 'executed-synthetic-render',
-    workerSha256: manifest.sourceFiles['src/lib/analyst-verifier/worker.mjs'],
+    workerSha256:
+      manifest.sourceFiles['src/lib/ai/assistant/analyst/render-queue/browser-capture.ts'],
     imagesSha256: manifest.sourceFiles['src/lib/analyst-verifier/images.mjs'],
-    entrypointSha256: manifest.sourceFiles['scripts/ai/verifier/container-worker.mjs'],
+    entrypointSha256: manifest.sourceFiles['src/app/(main)/assistant/browser-board-capture.ts'],
     capabilityDeniedWithoutGrant: true,
     expiredCapabilityDenied: true,
     desktopAndNarrow: true,

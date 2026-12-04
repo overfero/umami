@@ -25,7 +25,7 @@ A detailed getting started guide can be found at [umami.is/docs](https://umami.i
 
 ## 🛠 Installing from Source
 
-For a full deployment of this fork (Assistant, Analyst, board rendering, and automatic vision inspection), follow [Deploy Umami without Docker](docs/install-native.md). It covers PostgreSQL login, the pinned public build, [live vision preflight](docs/ai-analyst-vision-preflight.md), and a private acceptance check before opening access. In a managed sandbox use `native-managed` (no Landlock required; no additional OS isolation). The generic installation options below do not configure the full Analyst stack.
+For a full deployment of this fork (Assistant, Analyst, board rendering, and automatic vision inspection), follow [Deploy Umami without Docker](docs/install-native.md). It covers PostgreSQL login, the pinned public build, [live vision preflight](docs/ai-analyst-vision-preflight.md), and a private acceptance check before opening access. Visual capture uses the requesting user's browser, so a managed sandbox does not need Chromium, a guard, or a render worker. The generic installation options below do not configure the full Analyst stack.
 
 ### Requirements
 

@@ -18,9 +18,6 @@ export const policySources = [
   'src/app/(verifier)/browser-board-capture/BrowserBoardCapture.tsx',
   'src/lib/ai/assistant/analyst/render-queue/service.ts',
   'src/lib/ai/assistant/analyst/render-queue/inspection-contract.ts',
-  'src/lib/ai/assistant/analyst/render-queue/inspection-provider.ts',
-  'src/lib/ai/assistant/analyst/render-queue/inspection-store.ts',
-  'src/lib/ai/assistant/analyst/render-queue/inspection-worker.ts',
   'src/lib/ai/assistant/analyst/render-queue/store.ts',
   'scripts/ai/assistant-tools.mjs',
 ];

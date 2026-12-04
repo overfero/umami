@@ -28,9 +28,6 @@ import {
   assertFixturePortsFree,
   waitForFixtureReady,
 } from './startup.mjs';
-import { validateBubblewrapRuntime } from '../../../src/lib/analyst-verifier/bubblewrap.mjs';
-import { validateNativeManagedRuntime } from '../../../src/lib/analyst-verifier/native-managed.mjs';
-
 export const FIXTURE_DATABASE =
   'postgresql://ai_synthetic@127.0.0.1:25432/ai_synthetic?schema=analyst_fixture';
 const ENTRIES = [
@@ -196,15 +193,10 @@ export function fixtureEnv({
   port,
   nonce,
   piRoot,
-  verifier,
   flagsOff = false,
   built = false,
   databaseUrl = FIXTURE_DATABASE,
-  verifierRuntime = undefined,
-  nativeManaged = false,
   visualQueue = false,
-  renderWorker = false,
-  inspect = false,
 }) {
   return {
     PATH: process.env.PATH,
@@ -216,13 +208,7 @@ export function fixtureEnv({
     PORT: port,
     NEXT_TELEMETRY_DISABLED: '1',
     ...(visualQueue && !flagsOff ? { AI_ANALYST_RENDER_QUEUE_ENABLED: 'true' } : {}),
-    ...(visualQueue && renderWorker && !flagsOff
-      ? { AI_ANALYST_RENDER_WORKER_ENABLED: 'true' }
-      : {}),
-    ...(visualQueue && inspect && !flagsOff ? { ANALYST_FIXTURE_BACKGROUND_INSPECTION: '1' } : {}),
-    ...(visualQueue && renderWorker && inspect && !flagsOff
-      ? { AI_ANALYST_INSPECTION_WORKER_ENABLED: 'true' }
-      : {}),
+    ...(visualQueue && !flagsOff ? { AI_ANALYST_VERIFIER_ENABLED: 'true' } : {}),
     DATABASE_URL: databaseUrl,
     PGOPTIONS: `-c search_path=${fixtureSchema(databaseUrl)}`,
     APP_SECRET: 'synthetic-analyst-fixture-only',
@@ -234,50 +220,22 @@ export function fixtureEnv({
           AI_OFFLINE_FIXTURE_NONCE: nonce,
           AI_PI_ROOT: piRoot,
         }),
-    ...(verifier && verifierRuntime && !flagsOff
-      ? {
-          AI_ANALYST_VERIFIER_ENABLED: 'true',
-          AI_ANALYST_VERIFIER_LAUNCHER: nativeManaged ? 'native-managed' : 'bubblewrap',
-          AI_ANALYST_VERIFIER_RUNTIME: verifierRuntime,
-        }
-      : {}),
   };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const port = process.env.ANALYST_FIXTURE_PORT ?? '3327';
   const offPort = process.env.ANALYST_FIXTURE_FLAGS_OFF_PORT;
-  const overlapPort = process.env.ANALYST_FIXTURE_OVERLAP_PORT;
-  await assertFixturePortsFree([port, offPort, overlapPort]);
+  await assertFixturePortsFree([port, offPort]);
   const flagsOff = process.env.ANALYST_FIXTURE_FLAGS === 'off';
   const built = process.env.ANALYST_FIXTURE_BUILT === '1';
   const visualQueue = process.env.ANALYST_FIXTURE_VISUAL_QUEUE === '1';
-  const inspect = process.env.ANALYST_FIXTURE_VISUAL_INSPECTION === '1';
-  const bubblewrapRuntime = process.env.ANALYST_FIXTURE_BUBBLEWRAP_RUNTIME;
-  const nativeRuntime = process.env.ANALYST_FIXTURE_NATIVE_RUNTIME;
-  const nativeManaged = nativeRuntime !== undefined;
-  if (nativeManaged && bubblewrapRuntime !== undefined)
-    throw new Error('Select exactly one native verifier backend');
-  const dockerFree = nativeManaged || bubblewrapRuntime !== undefined;
-  if (dockerFree && (!visualQueue || !inspect))
-    throw new Error('The Docker-free fixture requires the built visual queue and inspection');
-  if (inspect && !visualQueue) throw new Error('The inspection fixture requires the visual queue');
   if (visualQueue && (!built || flagsOff || offPort))
     throw new Error('The visual queue test requires one built flags-on fixture');
   const piRoot = process.env.AI_PI_ROOT;
   if (!piRoot && !flagsOff)
     throw new Error('AI_PI_ROOT (pinned Pi install) required for the offline turn');
-  const verifierRuntime = nativeManaged
-    ? validateNativeManagedRuntime(nativeRuntime)
-    : dockerFree
-      ? validateBubblewrapRuntime(bubblewrapRuntime)
-      : undefined;
   const schemaOnly = process.env.ANALYST_FIXTURE_SCHEMA_ONLY === '1';
-  if (overlapPort && (!dockerFree || !built || !inspect || schemaOnly))
-    throw new Error('Two-replica proof requires native render, inspection and real migrations');
-  const verifier = !!verifierRuntime;
-  if (visualQueue && !verifier)
-    throw new Error('Select a native verifier runtime for the visual queue fixture');
   const nonce = randomBytes(32).toString('hex');
   const dir = sanitizedProject(resolve('.'), nonce, { localDependencies: built });
   if (built) installFixtureDependencies(dir);
@@ -289,7 +247,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   });
   if (generated.status !== 0) throw new Error('prisma generate failed');
   await withOwnedFixtureStartup({
-    ports: [port, offPort, overlapPort],
+    ports: [port, offPort],
     provision: () => ({
       databaseUrl: provisionFixtureDatabase(dir, nonce.slice(0, 24), { schemaOnly }),
     }),
@@ -309,7 +267,6 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       console.log(
         JSON.stringify({
           fixtureProject: dir,
-          verifier,
           flagsOff,
           built,
           schemaOnly,
@@ -321,18 +278,12 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         port,
         nonce,
         piRoot,
-        verifier,
-        verifierRuntime,
-        nativeManaged,
         built,
         databaseUrl,
         visualQueue,
-        inspect,
       };
       const next = join(dir, 'node_modules/.bin/next');
       const children = [];
-      let restartWithWorker;
-      let startOverlapWorker;
       const exits = new Map();
       const stopChild = async child => {
         if (child.pid && child.exitCode === null && child.signalCode === null) {
@@ -352,8 +303,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       process.on('SIGINT', onInterrupt);
       process.on('SIGTERM', onInterrupt);
       const nextCli = join(dir, 'node_modules/next/dist/bin/next');
-      if (overlapPort) mkdirSync(join(dir, '.visual-overlap'), { mode: 0o700 });
-      const start = async (p, off, mode, sourceUrl, renderWorker = false) => {
+      const start = async (p, off, mode, sourceUrl) => {
         await assertFixturePortsFree([p]);
         const key = randomBytes(32).toString('hex');
         const child = spawn(
@@ -371,10 +321,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
             cwd: dir,
             stdio: 'inherit',
             env: {
-              ...fixtureEnv({ ...env, port: p, flagsOff: off, renderWorker }),
+              ...fixtureEnv({ ...env, port: p, flagsOff: off }),
               ...(sourceUrl ? { NEXT_PUBLIC_SOURCE_URL: sourceUrl } : {}),
               ANALYST_FIXTURE_START_KEY: key,
-              ...(overlapPort && renderWorker ? { ANALYST_FIXTURE_OVERLAP: '1' } : {}),
             },
           },
         );
@@ -413,59 +362,12 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
             readFileSync(join(dir, '.next/BUILD_ID'), 'utf8').trim(),
             databaseUrl,
           );
-          const first = await start(port, flagsOff, 'start', sourceUrl);
+          await start(port, flagsOff, 'start', sourceUrl);
           if (offPort) await start(offPort, true, 'start', sourceUrl);
-          restartWithWorker = async () => {
-            await stopChild(first);
-            await start(port, false, 'start', sourceUrl, true);
-          };
-          if (overlapPort)
-            startOverlapWorker = () => start(overlapPort, false, 'start', sourceUrl, true);
         } else {
           await start(port, flagsOff, 'dev');
         }
         if (!children.length) throw new Error('Missing fixture child');
-        if (visualQueue) {
-          const { testVisualQueue } = await import('./visual-queue.mjs');
-          await testVisualQueue({
-            port,
-            databaseUrl,
-            restartWithWorker,
-            startOverlapWorker,
-            overlapDirectory: overlapPort ? join(dir, '.visual-overlap') : undefined,
-            dockerFree,
-            backend: nativeManaged ? 'native managed' : 'Bubblewrap',
-            inspect,
-          });
-          // Database fault injection below needs exclusive ownership of claims in this namespace.
-          await Promise.all(children.map(stopChild));
-          const integration = spawnSync(
-            resolve('node_modules/.bin/vitest'),
-            ['run', 'src/lib/ai/assistant/analyst/render-queue/queue.integration.test.ts'],
-            {
-              cwd: resolve('.'),
-              stdio: 'inherit',
-              timeout: 120_000,
-              env: {
-                PATH: process.env.PATH,
-                HOME: '/tmp',
-                APP_SECRET: 'synthetic-analyst-fixture-only',
-                ANALYST_QUEUE_DB_TEST: '1',
-                DATABASE_URL: databaseUrl,
-                PGOPTIONS: `-c search_path=${fixtureSchema(databaseUrl)}`,
-              },
-            },
-          );
-          if (integration.status !== 0)
-            throw new Error(
-              `Queue PostgreSQL integration failed (${integration.status ?? integration.signal})`,
-            );
-          if (dockerFree)
-            console.log(
-              'Ticket 04: same-schema PostgreSQL concurrency and inspection regression suite passed',
-            );
-          return;
-        }
         const outcome = await Promise.race(exits.values());
         process.exitCode = outcome.code ?? 1;
         if (process.exitCode !== 0)
