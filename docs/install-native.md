@@ -45,7 +45,7 @@ psql -X -W -h 127.0.0.1 -p 5432 -U umami -d umami -v ON_ERROR_STOP=1 \
 
 Use your actual port/host. For managed PostgreSQL use verified TLS and the operator-provided connection details. Set `DATABASE_URL` (for example `postgresql://umami:<url-encoded-password>@127.0.0.1:5432/umami`) and a fresh `APP_SECRET` (`openssl rand -hex 32`) in your supervisor's secret store or an owner-only file outside the repository. Do not reuse demo credentials or commit secrets.
 
-For an upgrade, back up the database and drain **all** old render and inspection workers before migration. See the [migration and rollback instructions](ai-analyst-visual-queue.md#render-queue).
+For an upgrade, back up the database and drain **all** old render and inspection workers before migration. See the [queue upgrade checklist](ai-analyst-visual-queue.md#configuration-and-upgrade).
 
 ## 3. Build the exact release and configure the server
 
@@ -71,7 +71,7 @@ AI_ANALYST_VERIFIER_ENABLED=true
 PORT=3000
 ```
 
-No launcher, runtime path, or worker flags are needed. Configure the trusted HTTPS vision gateway (`AI_PROVIDER`, `AI_MODEL`, `AI_BASE_URL`, `AI_EGRESS_ORIGINS`, `AI_PROVIDER_KEY`, and optional reasoning level) via the [AI runtime guide](ai-runtime.md). Screenshot delivery to the Assistant needs the operator-approved `AI_IMAGE_PREFLIGHT_PATH` and `AI_IMAGE_PREFLIGHT_SHA256` for the exact build and gateway. Follow [Vision preflight for this build](ai-analyst-vision-preflight.md) before enabling image delivery. New chat jobs use the Assistant's model, not a separate inspection worker. Apply queue migrations through `36_add_browser_capture` before startup; follow the [queue migration checklist](ai-analyst-visual-queue.md#render-queue). A local worker proof, expired receipt, or controlled-provider fixture does not grant live image access.
+No launcher, runtime path, or worker flags are needed. Configure the trusted HTTPS vision gateway (`AI_PROVIDER`, `AI_MODEL`, `AI_BASE_URL`, `AI_EGRESS_ORIGINS`, `AI_PROVIDER_KEY`, and optional reasoning level) via the [AI runtime guide](ai-runtime.md). Screenshot delivery to the Assistant needs the operator-approved `AI_IMAGE_PREFLIGHT_PATH` and `AI_IMAGE_PREFLIGHT_SHA256` for the exact build and gateway. Follow [Vision preflight for this build](ai-analyst-vision-preflight.md) before enabling image delivery. New chat jobs use the Assistant's model, not a separate inspection worker. Apply queue migrations through `36_add_browser_capture` before startup; follow the [queue migration checklist](ai-analyst-visual-queue.md#configuration-and-upgrade). An expired receipt, a receipt from another build, or a controlled-provider fixture does not grant live image access.
 
 ## 4. Start privately and verify before opening access
 
@@ -81,7 +81,19 @@ pnpm exec next start --hostname 127.0.0.1 --port "$PORT"
 
 Have your service supervisor run that command as the dedicated user from the built checkout. Put HTTPS and a streaming-capable reverse proxy in front of it, or use the platform's approved ingress. Allow same-origin capture and private uploads up to about 8 MiB. First rotate the default admin password on a new database while access is still private.
 
-Check `curl --fail --silent --show-error "http://127.0.0.1:$PORT/api/heartbeat"` on the host. Log in, create a board on synthetic data, and request visual verification in Assistant. Confirm queued/rendering progress, then ask the Assistant to describe a visible property of the saved synthetic board using the screenshot returned in the same turn. Confirm its response is visible after reopening, that screenshots are not replayed, and that stale revisions are not accepted. A `rendered` status is not a visual verdict. One user can have only one active visual check, including inspection; different users can progress concurrently, subject to worker capacity. Only expose the service after these checks pass on the target runtime. The browser capture tests exercise desktop and narrow render layout and canvas pixels with synthetic inputs; they do not qualify the model or ingress.
+Check `curl --fail --silent --show-error "http://127.0.0.1:$PORT/api/heartbeat"` on the host. Then run the [browser capture smoke test](#browser-capture-smoke-test) through the actual HTTPS ingress. A healthy heartbeat proves the app is reachable, not that vision works.
+
+### Browser capture smoke test
+
+1. Seed or select a synthetic site with pageviews and known custom events (for example `demo_add_to_cart` and `demo_checkout`). Log in through the CML ingress and open Assistant. Run this prompt **without asking for screenshots**:
+
+   > Buat board privat untuk situs sintetis ini dengan enam widget selama 7 hari terakhir, zona waktu Asia/Jakarta: tiga kartu total untuk pageviews, demo_add_to_cart, dan demo_checkout, serta tiga grafik garis harian untuk metrik yang sama. Jangan ubah board yang sudah ada.
+
+2. Keep the chat tab open; do not open the board manually. Confirm save and readback, followed by one `analyst_verify_render` call. In browser DevTools, check that the private `browser-capture` POST and PUT succeed on the chat origin. Do not export a HAR with credentials or image payloads. Confirm desktop and narrow panels and a visual finding in the original turn. A status of `rendered` alone means Pi received images, not that the layout passed.
+3. For vision qualification, run a second private check with a known detail visible only in the synthetic board image (for example whether a particular label is clipped at narrow width); ask about the detail without giving away the expected answer. Confirm the Assistant identifies it correctly, then reopen chat and verify that the response is retained but PNGs are not replayed.
+4. Repeat with a fresh synthetic board and close the chat tab during capture. Confirm the saved board remains available and no inspection success is reported without an image. Also verify that a stale revision or another user's request cannot submit capture. Do not expose the deployment before the target-runtime checks pass.
+
+If capture is blocked, distinguish ingress issues (same-origin framing, SSE buffering, upload limits), a denied or expired vision receipt, and a browser capture failure. Board save/readback can run with `AI_ANALYST_VERIFIER_ENABLED=false`. There is no server-browser fallback.
 
 ## 5. Optional: connect Kedai Demo and publish a temporary share
 
