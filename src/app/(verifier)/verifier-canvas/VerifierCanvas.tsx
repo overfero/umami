@@ -32,7 +32,7 @@ export function VerifierCanvas({ payload }: { payload: any }) {
       window.history.replaceState(
         null,
         '',
-        `/canvas?date=range:${wallTime(range.startAt)}:${wallTime(range.endAt)}`,
+        `${window.location.pathname}?date=range:${wallTime(range.startAt)}:${wallTime(range.endAt)}`,
       );
     }
     setReady(true);

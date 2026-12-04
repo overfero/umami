@@ -107,6 +107,7 @@ async function sweep(tx: Prisma.TransactionClient) {
   await tx.$executeRaw`
     UPDATE analyst_render_job
        SET status = CASE
+           WHEN browser_capture THEN 'failed'
            WHEN deadline_at <= clock_timestamp() THEN 'stale'
            WHEN attempts >= 2 THEN 'failed'
            ELSE 'queued' END,
@@ -207,7 +208,7 @@ export function enqueueRender(
   scope: TaskScope,
   render: RenderTarget,
   signal: AbortSignal,
-  { assistantDelivery = false } = {},
+  { assistantDelivery = false, browserCapture = false } = {},
 ) {
   return transaction(async tx => {
     await lockVisualAdmission(tx);
@@ -228,11 +229,12 @@ export function enqueueRender(
     const id = randomUUID();
     await tx.$executeRaw(Prisma.sql`
       INSERT INTO analyst_render_job (id, user_id, chat_id, task_id, board_id, board_revision,
-        analysis_revisions, expected_widgets, status, deadline_at, retain_until, assistant_delivery)
+        analysis_revisions, expected_widgets, status, deadline_at, retain_until, assistant_delivery, browser_capture)
       VALUES (${id}::uuid, ${scope.userId}::uuid, ${scope.chatId}::uuid, ${scope.taskId}::uuid,
         ${render.boardId}::uuid, ${render.boardRevision}, ${JSON.stringify(render.analysisRevisions)}::jsonb,
-        ${JSON.stringify(render.expectedWidgets)}::jsonb, 'queued', clock_timestamp() + interval '15 minutes',
-        clock_timestamp() + interval '1 hour', ${assistantDelivery})`);
+        ${JSON.stringify(render.expectedWidgets)}::jsonb, 'queued',
+        clock_timestamp() + CASE WHEN ${browserCapture} THEN interval '60 seconds' ELSE interval '15 minutes' END,
+        clock_timestamp() + interval '1 hour', ${assistantDelivery}, ${browserCapture})`);
     signal.throwIfAborted();
     return id;
   });
@@ -240,20 +242,32 @@ export function enqueueRender(
 
 export type RenderLease = NonNullable<Awaited<ReturnType<typeof claimRender>>>;
 
-export function claimRender({ platformManaged = false } = {}) {
+export function claimRender({
+  platformManaged = false,
+  browserJob,
+}: {
+  platformManaged?: boolean;
+  browserJob?: { id: string; chatId: string; userId: string };
+} = {}) {
   return transaction(async tx => {
     await lockVisualAdmission(tx);
     const token = randomUUID();
     const [row] = await tx.$queryRaw<Row[]>`
       UPDATE analyst_render_job job
       SET status = 'rendering', attempts = attempts + 1, lease_token = ${token}::uuid,
-          lease_until = clock_timestamp() + ${RENDER_LEASE_SECONDS}::int * interval '1 second',
+          lease_until = clock_timestamp() + ${browserJob ? 60 : RENDER_LEASE_SECONDS}::int * interval '1 second',
           native_render_until = CASE WHEN ${platformManaged}
             THEN clock_timestamp() + ${NATIVE_RENDER_SECONDS}::int * interval '1 second' ELSE NULL END
       WHERE job.id = (
         SELECT candidate.id FROM analyst_render_job candidate
         WHERE candidate.status = 'queued' AND candidate.deadline_at > clock_timestamp()
-          AND candidate.attempts < 2
+          AND ${
+            browserJob
+              ? Prisma.sql`candidate.browser_capture AND candidate.id = ${browserJob.id}::uuid
+            AND candidate.chat_id = ${browserJob.chatId}::uuid AND candidate.user_id = ${browserJob.userId}::uuid`
+              : Prisma.sql`NOT candidate.browser_capture`
+          }
+          AND candidate.attempts < ${browserJob ? 1 : 2}
           AND NOT EXISTS (SELECT 1 FROM analyst_render_slot active WHERE active.user_id = candidate.user_id)
           AND NOT EXISTS (SELECT 1 FROM analyst_render_job pending WHERE pending.user_id = candidate.user_id
             AND pending.status = 'screenshot-ready' AND pending.artifact_until > clock_timestamp()
@@ -268,6 +282,25 @@ export function claimRender({ platformManaged = false } = {}) {
       SELECT id, user_id, lease_token, lease_until, ${platformManaged}
       FROM analyst_render_job WHERE id = ${row.id}::uuid`);
     return { id: row.id, token, platformManaged, ...readRenderTarget(row) };
+  });
+}
+
+export function currentBrowserClaim(userId: string, chatId: string, id: string) {
+  return transaction(async tx => {
+    const [row] = await tx.$queryRaw<
+      (RenderTargetRow & { lease_token: ReturnType<typeof randomUUID> })[]
+    >(Prisma.sql`
+      SELECT user_id, chat_id, task_id, board_id, board_revision, analysis_revisions,
+        expected_widgets, lease_token FROM analyst_render_job j
+      WHERE j.id = ${id}::uuid AND j.user_id = ${userId}::uuid AND j.chat_id = ${chatId}::uuid
+        AND j.browser_capture AND j.assistant_delivery AND j.status = 'rendering'
+        AND j.lease_until > clock_timestamp() AND j.deadline_at > clock_timestamp()
+        AND j.retain_until > clock_timestamp()
+        AND EXISTS (SELECT 1 FROM analyst_render_slot s WHERE s.job_id = j.id AND s.phase = 'render'
+          AND s.lease_token = j.lease_token AND s.lease_until > clock_timestamp())`);
+    return row
+      ? { id, token: row.lease_token, platformManaged: false, ...readRenderTarget(row) }
+      : null;
   });
 }
 
@@ -294,6 +327,7 @@ export async function ownsLease(job: RenderLease) {
 }
 
 export interface RenderEvidence {
+  source?: 'user_browser';
   receipt: RestrictedReceipt;
   lengths: number[];
 }

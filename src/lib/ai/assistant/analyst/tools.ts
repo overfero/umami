@@ -34,7 +34,7 @@ import {
 import { observationsSchema } from './render-queue/inspection-contract';
 import { sanitize } from './sanitize';
 import { TaskFenceError } from '@/queries/prisma/analysis';
-import { isAnalystRenderQueueEnabled } from '@/lib/analyst/flags';
+import { isAnalystBrowserCaptureEnabled, isAnalystRenderQueueEnabled } from '@/lib/analyst/flags';
 
 export const ANALYST_TOOLS = [
   'analyst_discover',
@@ -778,10 +778,19 @@ async function queueRender(
   task: Task,
 ) {
   const { verifierLauncher } = await import('./deps');
-  if (!verifierLauncher())
+  const browserCapture = isAnalystBrowserCaptureEnabled() && input.assistantRenderDelivery === true;
+  if (!browserCapture && !verifierLauncher())
     return fail('verifier_unavailable', 'Visual verification is unavailable; data checks only', {
       visualStatus: 'visual_pending',
     });
+  if (browserCapture && !canInspectImages(input.imageCapability))
+    return fail(
+      'image_capability_unavailable',
+      'Image inspection is unavailable; data checks only',
+      {
+        visualStatus: 'visual_pending',
+      },
+    );
   const { captureRenderTarget } = await import('./render-queue/authority');
   const { enqueueRender } = await import('./render-queue/store');
   const signal = input.interaction.signal;
@@ -793,11 +802,13 @@ async function queueRender(
   await consume(input.scope, args.rerender ? 'rerenders' : 'renders');
   const id = await enqueueRender(input.scope, target, signal, {
     assistantDelivery: input.assistantRenderDelivery === true,
+    browserCapture,
   });
   return id
     ? {
         ok: true,
         jobId: id,
+        ...(browserCapture ? { browserCapture: true } : {}),
         boardRevision: target.boardRevision,
         status: 'queued',
         visualStatus: 'visual_pending',

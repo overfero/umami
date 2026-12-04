@@ -2,6 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { assistantPrompt } from './prompt';
 
 describe('assistant chart instructions', () => {
+  it('requests a visual check by default after creating and reading back a board', () => {
+    const prompt = assistantPrompt(undefined, true, true);
+    expect(prompt).toContain('after saving it and successfully reading back its data');
+    expect(prompt).toContain('the user does not need to ask separately');
+    expect(prompt).toContain('Skip the visual check if the user explicitly declines it');
+  });
   it('advertises supported comparison metrics and explicit millisecond ranges', () => {
     const prompt = assistantPrompt();
     expect(prompt).toContain("metric:'visitors'|'pageviews'");

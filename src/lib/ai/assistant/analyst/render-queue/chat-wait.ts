@@ -65,8 +65,11 @@ export async function renderToolResponse(
           ok: true,
           status: 'rendered',
           receipt: delivery.receipt,
+          ...(delivery.source ? { source: delivery.source } : {}),
           message:
-            'Screenshots of the saved revision. Assess them against the user’s request. Rendering alone is not verification.',
+            delivery.source === 'user_browser'
+              ? 'User-browser captures for the saved revision; pixels are not independently attested. Assess only what is visible, noting gaps. Do not certify data or the full board from these images.'
+              : 'Screenshots of the saved revision. Assess them against the user’s request. Rendering alone is not verification.',
         },
         images: delivery.images,
       };

@@ -67,6 +67,7 @@ export async function deliverAssistantRender(
     }));
     return {
       receipt: artifact.evidence.receipt,
+      source: artifact.evidence.source,
       images,
       release,
       renew: () => renewAssistantRender(userId, id, artifact.token),

@@ -15,7 +15,11 @@ import { store, summary } from './store';
 import { runAssistant } from './runtime';
 import { executeTool, Interaction, validLink } from './tools';
 import { advanceTurn, clearResults, finishTurn } from './analytics/results';
-import { isAnalystEnabled, isAnalystRenderQueueEnabled } from '@/lib/analyst/flags';
+import {
+  isAnalystBrowserCaptureEnabled,
+  isAnalystEnabled,
+  isAnalystRenderQueueEnabled,
+} from '@/lib/analyst/flags';
 import { z } from 'zod';
 import { ImageToolResult } from './runtime';
 import type { AnalystToolName } from './analyst/tools';
@@ -361,6 +365,7 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
         let visualPending = false;
         let releaseVisualSlot: ((delivered: boolean) => Promise<number>) | undefined;
         let visualDelivered = false;
+        let browserCaptureInFlight = false;
         let visualLeaseTimer: ReturnType<typeof setInterval> | undefined;
         // Legacy: fixed 5-minute wall clock. Analyst: 5 minutes of non-waiting execution.
         const timeout = analyst ? undefined : setTimeout(() => controller.abort(), 300000);
@@ -409,13 +414,18 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
                   lifecycle &&
                   (lifecycle.ANALYST_TOOLS as readonly string[]).includes(name)
                 ) {
-                  if (name === 'analyst_verify_render' && releaseVisualSlot)
+                  if (
+                    name === 'analyst_verify_render' &&
+                    (releaseVisualSlot || browserCaptureInFlight)
+                  )
                     return {
                       ok: false,
                       message:
                         'Screenshots were already delivered in this turn. Request another render in a new turn.',
                     };
                   emitTask(undefined, analystToolPhase(name) ?? undefined);
+                  if (name === 'analyst_verify_render' && isAnalystBrowserCaptureEnabled())
+                    browserCaptureInFlight = true;
                   const toolStartedAt = Date.now();
                   const outcome = await lifecycle.executeAnalystTool(
                     name as AnalystToolName,
@@ -495,6 +505,8 @@ export async function runTurn(request: Request, context: Context): Promise<Respo
                       // Image capability absence is distinct from configured verifier failure.
                       ((!renderQueue && result?.ok === true) || visualPending);
                     if (queued && assistantRenderDelivery && !releaseVisualSlot) {
+                      if (result.browserCapture === true)
+                        emit({ type: 'browser-capture', chatId, jobId: result.jobId });
                       const render = await renderToolResponse(
                         { userId, chatId, id: result.jobId, expiresAt: toolStartedAt + 60_000 },
                         controller.signal,

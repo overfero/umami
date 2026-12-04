@@ -370,6 +370,24 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/api/ai/assistant/chats/{chatId}/visual-jobs/{jobId}/browser-capture': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    /** Submit bounded PNG panels to an owned browser capture */
+    put: operations['uploadAiAssistantBrowserCapture'];
+    /** Claim a private browser capture and prepare its revision-bound canvas */
+    post: operations['startAiAssistantBrowserCapture'];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   '/api/ai/boards/chat': {
     parameters: {
       query?: never;
@@ -5821,6 +5839,153 @@ export interface operations {
             /** @description Error details returned when the operation fails. */
             error: string;
           };
+        };
+      };
+    };
+  };
+  uploadAiAssistantBrowserCapture: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        chatId: string;
+        jobId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        'application/json':
+          | {
+              /** @constant */
+              failed: true;
+            }
+          | {
+              panels: {
+                /** @description Number of rows to skip before returning results. */
+                offset: number;
+                png: string;
+                width: 1440 | 390;
+              }[];
+            };
+      };
+    };
+    responses: {
+      /** @description Successful response. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': {
+            /**
+             * @description Whether the operation succeeded.
+             * @constant
+             */
+            ok: true;
+          };
+        };
+      };
+      /** @description Capture is unavailable, no longer authorized, or invalid. */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': null;
+        };
+      };
+      /** @description Capture is unavailable, no longer authorized, or invalid. */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': null;
+        };
+      };
+      /** @description Capture is unavailable, no longer authorized, or invalid. */
+      409: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': null;
+        };
+      };
+      /** @description Capture is unavailable, no longer authorized, or invalid. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': null;
+        };
+      };
+    };
+  };
+  startAiAssistantBrowserCapture: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        chatId: string;
+        jobId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful response. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': {
+            scope: {
+              [key: string]: unknown;
+            };
+            widgets: {
+              [key: string]: unknown;
+            }[];
+          };
+        };
+      };
+      /** @description Capture is unavailable, no longer authorized, or invalid. */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': null;
+        };
+      };
+      /** @description Capture is unavailable, no longer authorized, or invalid. */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': null;
+        };
+      };
+      /** @description Capture is unavailable, no longer authorized, or invalid. */
+      409: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': null;
+        };
+      };
+      /** @description Capture is unavailable, no longer authorized, or invalid. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': null;
         };
       };
     };

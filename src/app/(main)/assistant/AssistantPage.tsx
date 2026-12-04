@@ -286,7 +286,20 @@ export function AssistantPage() {
         abort.signal,
       );
       if (!response.body) throw new Error('Assistant stream unavailable.');
+      const captureJobs = new Set<string>();
       await readAssistantStream(response.body, abort.signal, event => {
+        if (
+          event.type === 'browser-capture' &&
+          event.chatId === id &&
+          !captureJobs.has(event.jobId)
+        ) {
+          captureJobs.add(event.jobId);
+          void import('./browser-board-capture')
+            .then(({ captureBoardForChat }) => {
+              if (!abort.signal.aborted) return captureBoardForChat(id, event.jobId, abort.signal);
+            })
+            .catch(() => undefined);
+        }
         if (event.type === 'title') {
           setChats(list =>
             list.map(item => (item.id === event.chatId ? { ...item, title: event.title } : item)),
@@ -375,6 +388,7 @@ export function AssistantPage() {
               ),
             },
         );
+      abort.abort(); // Dispose any capture iframe still associated with this completed turn.
       activeTarget.current = null;
       controller.current = null;
       if (taskId) void refreshTask(taskId);

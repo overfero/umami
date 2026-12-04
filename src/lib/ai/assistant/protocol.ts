@@ -10,6 +10,8 @@ export const ASSISTANT_API = {
   /** GET → AssistantChat, PATCH {title} → AssistantChatSummary, DELETE → {ok:true} */
   chat: (chatId: string) => `/ai/assistant/chats/${chatId}`,
   visualJobs: (chatId: string) => `/ai/assistant/chats/${chatId}/visual-jobs`,
+  browserCapture: (chatId: string, jobId: string) =>
+    `/ai/assistant/chats/${chatId}/visual-jobs/${jobId}/browser-capture`,
   /**
    * POST {message, context?} with `Accept: text/event-stream` → SSE of AssistantStreamEvent.
    * One active turn per chat. The user message is persisted before streaming starts and the
@@ -203,6 +205,7 @@ export type AssistantStreamEvent =
   | { type: 'title'; chatId: string; title: string }
   | { type: 'task'; taskId: string; status: AnalystTaskStatus; phase: AnalystPhase }
   | { type: 'visual-job'; chatId: string; job: VisualJob }
+  | { type: 'browser-capture'; chatId: string; jobId: string }
   | { type: 'done'; message: AssistantMessage }
   | { type: 'error'; error: string; message?: AssistantMessage };
 
@@ -218,6 +221,7 @@ export const ASSISTANT_STREAM_EVENTS = [
   'title',
   'task',
   'visual-job',
+  'browser-capture',
   'done',
   'error',
 ] as const;

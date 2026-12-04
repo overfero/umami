@@ -146,7 +146,7 @@ afterAll(async () => {
   // Namespace is exclusively owned and dropped by the fixture launcher, not this test.
 });
 
-async function submit(principal = userId, assistantDelivery = false) {
+async function submit(principal = userId, assistantDelivery = false, browserCapture = false) {
   const chat = await createChat(principal, 'Queue integration');
   testChats.set(chat.id, null);
   const task = await ensureTask(principal, chat.id, 'Render');
@@ -159,12 +159,36 @@ async function submit(principal = userId, assistantDelivery = false) {
     { chatId: chat.id, userId: principal, taskId: task.id },
     target!,
     signal,
-    { assistantDelivery },
+    { assistantDelivery, browserCapture },
   );
   testChats.set(chat.id, id);
   expect(id).not.toBeNull();
   return { id: id!, chatId: chat.id, signal };
 }
+
+test.skipIf(!enabled)(
+  'browser jobs are claimed only by their owner and deliver once through the shared queue',
+  async () => {
+    const { id, chatId, signal } = await submit(userId, true, true);
+    expect(await queue.claimRender()).toBeNull();
+    expect(await queue.claimRender({ browserJob: { userId: other, chatId, id } })).toBeNull();
+    const job = (await queue.claimRender({ browserJob: { userId, chatId, id } }))!;
+    expect(job.id).toBe(id);
+    expect(await queue.currentBrowserClaim(other, chatId, id)).toBeNull();
+    expect(await queue.currentBrowserClaim(userId, chatId, id)).toEqual(job);
+    const result = syntheticEvidence(job);
+    await queue.finishRender(job, {
+      ...result,
+      evidence: { ...result.evidence, source: 'user_browser' },
+    });
+    expect(await queue.currentBrowserClaim(userId, chatId, id)).toBeNull();
+    const evidence = await service.deliverAssistantRender(userId, chatId, id, signal);
+    expect(evidence?.source).toBe('user_browser');
+    expect(evidence?.images).toHaveLength(2);
+    expect(await service.deliverAssistantRender(userId, chatId, id, signal)).toBeNull();
+    await evidence?.release(true);
+  },
+);
 
 type Lease = import('./store').RenderLease;
 

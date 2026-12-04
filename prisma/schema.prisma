@@ -107,6 +107,7 @@ model AnalystRenderJob {
   inspectionUntil   DateTime? @map("inspection_until") @db.Timestamptz(6)
   inspectionAttempts Int      @default(0) @map("inspection_attempts")
   assistantDelivery Boolean @default(false) @map("assistant_delivery")
+  browserCapture    Boolean @default(false) @map("browser_capture")
   inspectionDispatched Boolean @default(false) @map("inspection_dispatched")
   inspectionResult  Json?     @map("inspection_result")
   receipt           Json?
